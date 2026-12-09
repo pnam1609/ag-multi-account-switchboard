@@ -35,6 +35,7 @@ export class QuotaManager {
     /** Email hint from a switch that arrived during an in-flight refresh */
     private pendingHint: string | undefined;
     private pendingManualRefresh = false;
+    private pendingBypassLock = false;
     private readonly serverDiscovery = new ServerDiscoveryService();
     private readonly switchService: AccountSwitchService;
     private readonly tokenBaseService = new TokenBaseService();
@@ -446,7 +447,7 @@ export class QuotaManager {
         }
     }
 
-    async refresh(activeEmailHint?: string) {
+    async refresh(activeEmailHint?: string, opts?: { bypassLock?: boolean }) {
         // Suppress refresh during active switch lifecycle to prevent premature renders
         if (this.switchController && !this.switchController.signal.aborted) {
             log.info('refresh: SUPPRESSED (switch lifecycle active)');
@@ -459,6 +460,7 @@ export class QuotaManager {
             } else {
                 this.pendingManualRefresh = true;
             }
+            if (opts?.bypassLock) this.pendingBypassLock = true;
             log.diag(`refresh: QUEUED (hint=${activeEmailHint || 'manual'})`);
             return;
         }
@@ -469,7 +471,7 @@ export class QuotaManager {
         // extension host restart only one panel got data and the others stayed
         // empty until a later poll happened to win (measured: 2 of 3 empty).
         const lock = new PollLock();
-        if (this.hasRefreshed && !await lock.tryAcquire()) {
+        if (!opts?.bypassLock && this.hasRefreshed && !await lock.tryAcquire()) {
             log.diag('refresh: SKIPPED (lock held by another instance)');
             return;
         }
@@ -528,6 +530,10 @@ export class QuotaManager {
             } else {
                 this.lastLocalData = null;
                 this.lastLocalDataAt = 0;
+                // A cached serverInfo that stopped answering (e.g. hub restarted
+                // or another IDE closed) must be dropped immediately so the next
+                // retry re-discovers instead of hammering the dead port for 60s.
+                if (serverInfo) this.cachedServer = null;
                 // Startup races are the common case here, not a real absence —
                 // keep retrying briefly before settling on the error.
                 const retrying = this.scheduleServerRetry();
@@ -593,12 +599,14 @@ export class QuotaManager {
             await lock.release();
             const hint = this.pendingHint;
             const manualPending = this.pendingManualRefresh;
+            const bypassLock = this.pendingBypassLock;
             this.pendingHint = undefined;
             this.pendingManualRefresh = false;
+            this.pendingBypassLock = false;
             if (hint) {
-                this.refresh(hint);
+                this.refresh(hint, bypassLock ? { bypassLock: true } : undefined);
             } else if (manualPending) {
-                this.refresh();
+                this.refresh(undefined, bypassLock ? { bypassLock: true } : undefined);
             }
         }
     }

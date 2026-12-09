@@ -326,8 +326,15 @@ let _sqlite3Cache: any = undefined; // undefined = not tried, null = failed, obj
 export function getSqlite3Module(appRoot?: string): any {
     if (_sqlite3Cache !== undefined) return _sqlite3Cache;
 
-    const candidates = appRoot
-        ? [appRoot, ...AG_APP_ROOT_CANDIDATES]
+    let resolvedAppRoot = appRoot;
+    if (!resolvedAppRoot) {
+        try {
+            resolvedAppRoot = (require('vscode').env?.appRoot as string) || undefined;
+        } catch { /* outside the extension host (e.g. detached worker) */ }
+    }
+
+    const candidates = resolvedAppRoot
+        ? [resolvedAppRoot, ...AG_APP_ROOT_CANDIDATES.filter(r => r !== resolvedAppRoot)]
         : AG_APP_ROOT_CANDIDATES;
 
     for (const root of candidates) {

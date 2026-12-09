@@ -61,7 +61,7 @@ export interface HubEndpoint { pid: string; port: number; csrf: string }
  * it waits for the switch to finish, and the switch stops waiting for this
  * window's hub, which only that restart can move.
  */
-export const agyState = { switching: false, hostRestartPending: false };
+export const agyState = { switching: false, hostRestartPending: false, verifyingOwnHub: false };
 
 interface AgyProcess { pid: string; ppid: number; args: string }
 
@@ -161,9 +161,9 @@ export class AgyHubKeeper implements vscode.Disposable {
     }
 
     /** Ask for a check now, e.g. right after this window wrote the store. */
-    schedule(reason: string): void {
+    schedule(reason: string, delayMs = DEBOUNCE_MS): void {
         if (this.timer) clearTimeout(this.timer);
-        this.timer = setTimeout(() => { this.timer = null; void this.reconcile(reason); }, DEBOUNCE_MS);
+        this.timer = setTimeout(() => { this.timer = null; void this.reconcile(reason); }, delayMs);
     }
 
     /**
@@ -205,17 +205,24 @@ export class AgyHubKeeper implements vscode.Disposable {
 
     private async reconcile(reason: string): Promise<void> {
         if (this.running) { this.again = true; return; }
+        // On Windows/Linux, switchAgy() actively verifies and (if needed)
+        // restarts this window's own hub inside its snapshot block. Defer
+        // until it finishes so we don't race or burn a recovery slot.
+        if (agyState.verifyingOwnHub) {
+            this.schedule('post-verify', 500);
+            return;
+        }
         this.running = true;
         try {
-            const stored = (await readAgyKeychainIdentity()) || readAgyIdentity();
+            const keychain = await readAgyKeychainIdentity();
+            const stored = keychain || readAgyIdentity();
             const hub = await findOwnHub();
             if (!stored || !hub) return;
             const current = await hubIdentity(hub).catch(() => '');
             if (!current || current.toLowerCase() === stored.toLowerCase()) return;
 
             // The keychain is what GetAuthStatus re-reads. Without it (no
-            // macOS keychain) only a restart picks up the token file.
-            const keychain = await readAgyKeychainIdentity();
+            // credential store entry) only a restart picks up the token file.
             if (keychain && keychain.toLowerCase() === stored.toLowerCase()) {
                 const t0 = Date.now();
                 await hubCall(hub, 'GetAuthStatus').catch(e => log.warn('GetAuthStatus failed:', e?.message));

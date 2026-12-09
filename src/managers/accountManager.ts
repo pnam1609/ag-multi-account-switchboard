@@ -4,19 +4,25 @@ import { TrackedAccount, StoredTokens, AccountQuota } from '../types';
 import { SECRETS_PREFIX, ACCOUNTS_LIST_KEY, TOKEN_REFRESH_BUFFER_SECS } from '../constants';
 import { GoogleAuthService } from '../services/googleAuth';
 import { QuotaApiService } from '../services/quotaApi';
+import { SharedAccountStore } from '../services/accountSync';
 import { createLogger } from '../utils/logger';
 
 const log = createLogger('AccountManager');
 
-export class AccountManager {
+export class AccountManager implements vscode.Disposable {
+    private static readonly TOKEN_TS_KEY = 'ag.accountTokenTimestamps';
+
     private accounts: TrackedAccount[] = [];
     private quotaCache = new Map<string, AccountQuota>();
+    private syncInFlight = false;
+    private syncQueued = false;
 
     private _onDidChange = new vscode.EventEmitter<void>();
     public readonly onDidChange = this._onDidChange.event;
 
     private readonly authService = new GoogleAuthService();
     private readonly quotaApi = new QuotaApiService();
+    private readonly sharedStore = new SharedAccountStore();
 
     constructor(private readonly context: vscode.ExtensionContext) {}
 
@@ -26,6 +32,52 @@ export class AccountManager {
 
     async initialize(): Promise<void> {
         this.accounts = this.context.globalState.get<TrackedAccount[]>(ACCOUNTS_LIST_KEY, []);
+        this.sharedStore.startWatching(() => { void this.syncWithSharedStore(); });
+        void this.syncWithSharedStore();
+    }
+
+    dispose(): void {
+        this.sharedStore.dispose();
+        this._onDidChange.dispose();
+    }
+
+    /** Reconcile local globalState/SecretStorage with the cross-IDE shared account store. */
+    async syncWithSharedStore(): Promise<void> {
+        if (this.syncInFlight) {
+            this.syncQueued = true;
+            return;
+        }
+        this.syncInFlight = true;
+        try {
+            const localTokenTs = this.context.globalState.get<Record<string, number>>(AccountManager.TOKEN_TS_KEY, {});
+            const result = await this.sharedStore.reconcile(
+                this.accounts,
+                localTokenTs,
+                email => Promise.resolve(this.context.secrets.get(SECRETS_PREFIX + email)),
+                (email, raw) => Promise.resolve(this.context.secrets.store(SECRETS_PREFIX + email, raw)),
+                email => Promise.resolve(this.context.secrets.delete(SECRETS_PREFIX + email)),
+            );
+
+            if (result.tokenTsChanged) {
+                await this.context.globalState.update(AccountManager.TOKEN_TS_KEY, result.tokenTimestamps);
+            }
+            if (result.accountsChanged) {
+                this.accounts = result.accounts;
+                await this.context.globalState.update(ACCOUNTS_LIST_KEY, this.accounts);
+                for (const id of result.removedIds) {
+                    this.quotaCache.delete(id);
+                }
+                this._onDidChange.fire();
+            }
+        } catch (e) {
+            log.warn('syncWithSharedStore failed:', (e as Error)?.message);
+        } finally {
+            this.syncInFlight = false;
+            if (this.syncQueued) {
+                this.syncQueued = false;
+                void this.syncWithSharedStore();
+            }
+        }
     }
 
     // --- Account CRUD ---
@@ -51,10 +103,18 @@ export class AccountManager {
         const account = this.accounts.find(a => a.id === accountId);
         if (!account) return;
 
+        const now = Date.now();
         await this.context.secrets.delete(SECRETS_PREFIX + account.email);
         this.accounts = this.accounts.filter(a => a.id !== accountId);
         await this.context.globalState.update(ACCOUNTS_LIST_KEY, this.accounts);
+        const tokenTs = { ...this.context.globalState.get<Record<string, number>>(AccountManager.TOKEN_TS_KEY, {}) };
+        delete tokenTs[account.email.toLowerCase()];
+        await this.context.globalState.update(AccountManager.TOKEN_TS_KEY, tokenTs);
         this.quotaCache.delete(accountId);
+
+        await this.sharedStore.removeAccount(account.email, now).catch(e =>
+            log.warn(`shared removeAccount failed for ${account.email}:`, (e as Error)?.message));
+
         this._onDidChange.fire();
     }
 
@@ -182,6 +242,7 @@ export class AccountManager {
         // Auto-refresh if expired (with buffer) or if force-refresh requested (e.g. switch)
         if (forceRefresh || Date.now() / 1000 > tokens.expiry_timestamp - TOKEN_REFRESH_BUFFER_SECS) {
             const refreshed = await this.authService.refreshAccessToken(tokens.refresh_token);
+            const rotated = Boolean(refreshed.refresh_token && refreshed.refresh_token !== tokens.refresh_token);
             const updated: StoredTokens = {
                 access_token: refreshed.access_token,
                 // Google may rotate refresh_token — always prefer new one if returned
@@ -189,19 +250,31 @@ export class AccountManager {
                 expiry_timestamp: Math.floor(Date.now() / 1000) + (refreshed.expires_in || 3600),
             };
             await this.context.secrets.store(SECRETS_PREFIX + email, JSON.stringify(updated));
+            if (rotated) {
+                const account = this.accounts.find(a => a.email.toLowerCase() === email.toLowerCase());
+                if (account) {
+                    const now = Date.now();
+                    const tokenTs = { ...this.context.globalState.get<Record<string, number>>(AccountManager.TOKEN_TS_KEY, {}) };
+                    tokenTs[email.toLowerCase()] = now;
+                    await this.context.globalState.update(AccountManager.TOKEN_TS_KEY, tokenTs);
+                    void this.sharedStore.pushAccount(account, updated, now).catch(e =>
+                        log.warn(`shared rotated token sync failed for ${email}:`, (e as Error)?.message));
+                }
+            }
             return updated;
         }
 
         return tokens;
     }
 
-    private async storeTokens(email: string, tokens: { access_token: string; refresh_token: string; expires_in: number }): Promise<void> {
+    private async storeTokens(email: string, tokens: { access_token: string; refresh_token: string; expires_in: number }): Promise<StoredTokens> {
         const stored: StoredTokens = {
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
             expiry_timestamp: Math.floor(Date.now() / 1000) + (tokens.expires_in || 3600),
         };
         await this.context.secrets.store(SECRETS_PREFIX + email, JSON.stringify(stored));
+        return stored;
     }
 
     // --- Token Login & Export ---
@@ -269,23 +342,38 @@ export class AccountManager {
         name: string | undefined,
         tokens: { access_token: string; refresh_token: string; expires_in: number },
     ): Promise<void> {
-        const existing = this.accounts.find(a => a.email === email);
+        const now = Date.now();
+        const existing = this.accounts.find(a => a.email.toLowerCase() === email.toLowerCase());
+        let account: TrackedAccount;
+        let stored: StoredTokens;
 
         if (existing) {
-            await this.storeTokens(email, tokens);
-            vscode.window.showInformationMessage(`✅ Token refreshed for ${email}`);
+            account = existing;
+            if (name && name !== existing.name) {
+                existing.name = name;
+                await this.context.globalState.update(ACCOUNTS_LIST_KEY, this.accounts);
+            }
+            stored = await this.storeTokens(existing.email, tokens);
+            vscode.window.showInformationMessage(`✅ Token refreshed for ${existing.email}`);
         } else {
-            const account: TrackedAccount = {
+            account = {
                 id: crypto.randomBytes(8).toString('hex'),
                 email,
                 name: name || email,
-                addedAt: Date.now(),
+                addedAt: now,
             };
             this.accounts.push(account);
             await this.context.globalState.update(ACCOUNTS_LIST_KEY, this.accounts);
-            await this.storeTokens(account.email, tokens);
+            stored = await this.storeTokens(account.email, tokens);
             vscode.window.showInformationMessage(`✅ Account added: ${email}`);
         }
+
+        const tokenTs = { ...this.context.globalState.get<Record<string, number>>(AccountManager.TOKEN_TS_KEY, {}) };
+        tokenTs[account.email.toLowerCase()] = now;
+        await this.context.globalState.update(AccountManager.TOKEN_TS_KEY, tokenTs);
+
+        await this.sharedStore.pushAccount(account, stored, now).catch(e =>
+            log.warn(`shared pushAccount failed for ${account.email}:`, (e as Error)?.message));
 
         this._onDidChange.fire();
     }

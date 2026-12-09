@@ -24,7 +24,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { spawn } from 'child_process';
+import { readKeyringEntry, writeKeyringEntry } from './keyring';
 
 export const AGY_TOKEN_FILE = path.join(os.homedir(), '.gemini', 'jetski-standalone-oauth-token');
 export const AGY_BINARY = path.join(os.homedir(), '.gemini', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy');
@@ -35,79 +35,49 @@ const WRITER_ID = crypto.randomBytes(16).toString('base64url').slice(0, 22);
 let _agyMode: boolean | undefined;
 
 /**
- * True when this IDE runs the 2.6 hub architecture. Decided by the IDE build
- * itself (it ships the agy extension instead of the language server one), not
- * by ~/.gemini — the standalone agy CLI can be installed next to an older IDE.
+ * True when this IDE runs the 2.6 hub architecture — either Antigravity IDE
+ * 2.6+ (ships built-in extensions/agy) or VS Code with the google-antigravity
+ * extension installed. Older Antigravity builds (<= 2.5) ship
+ * extensions/antigravity + USS and stay false even when the standalone agy CLI
+ * is installed alongside them.
  */
 export function isAgyMode(): boolean {
     if (_agyMode === undefined) {
         let appRoot = '';
-        try { appRoot = require('vscode').env.appRoot as string; } catch { /* outside the extension host */ }
-        _agyMode = appRoot
-            ? fs.existsSync(path.join(appRoot, 'extensions', 'agy'))
-            : fs.existsSync(AGY_TOKEN_FILE);
+        let hasAgyExt = false;
+        let hasUss = false;
+        try {
+            const vsc = require('vscode');
+            appRoot = (vsc.env?.appRoot as string) || '';
+            hasAgyExt = Boolean(vsc.extensions?.getExtension?.('google.google-antigravity'));
+            hasUss = Boolean((vsc as any).antigravityUnifiedStateSync);
+        } catch { /* outside the extension host */ }
+
+        if (hasAgyExt || (appRoot && fs.existsSync(path.join(appRoot, 'extensions', 'agy')))) {
+            _agyMode = true;
+        } else if (appRoot && (fs.existsSync(path.join(appRoot, 'extensions', 'antigravity')) || hasUss)) {
+            _agyMode = false;
+        } else {
+            _agyMode = fs.existsSync(AGY_TOKEN_FILE) || fs.existsSync(AGY_BINARY);
+        }
     }
     return _agyMode;
 }
 
 const KEYCHAIN_SERVICE = 'gemini';
 const KEYCHAIN_ACCOUNT = 'antigravity';
-const KEYRING_PREFIX = 'go-keyring-base64:';
 
 /**
  * The OS credential store holding the hub's account. agy uses
- * zalando/go-keyring (module path read from the agy binary, 2026-11-06),
- * whose layout per platform is:
- *   macOS    Keychain generic password, service "gemini", account
- *            "antigravity"; value "go-keyring-base64:" + base64(JSON)
- *   Windows  Credential Manager generic credential "gemini:antigravity",
- *            user "antigravity"; blob = the JSON's UTF-8 bytes
- *   Linux    Secret Service item with attributes service=gemini,
- *            username=antigravity; secret = the JSON
- * Only macOS has been run against a real hub. Windows and Linux follow the
- * library's source; switchAgy verifies the result and rolls back if the hub
- * does not take it.
+ * zalando/go-keyring (module path read from the agy binary, 2026-11-06).
  */
-export async function readKeyringRaw(): Promise<string | null> {
-    switch (process.platform) {
-        case 'darwin': {
-            const out = await run('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT, '-w']);
-            if (out === null) return null;
-            const v = out.trim();
-            return v.startsWith(KEYRING_PREFIX) ? Buffer.from(v.slice(KEYRING_PREFIX.length), 'base64').toString('utf8') : v;
-        }
-        case 'win32': {
-            const out = await runPowerShell(`${WIN_CRED_TYPE}\n$b = [AgCred]::Read('${WIN_TARGET}'); if ($b -ne $null) { [Console]::Out.Write($b) }`);
-            return out ? Buffer.from(out.trim(), 'base64').toString('utf8') : null;
-        }
-        case 'linux':
-            return await run('secret-tool', ['lookup', 'service', KEYCHAIN_SERVICE, 'username', KEYCHAIN_ACCOUNT]);
-        default:
-            return null;
-    }
+export function readKeyringRaw(): Promise<string | null> {
+    return readKeyringEntry(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
 }
 
 /** Write a raw value back, e.g. to restore what readKeyringRaw returned. The secret goes over stdin, never argv. */
-export async function writeKeyringRaw(value: string): Promise<void> {
-    switch (process.platform) {
-        case 'darwin': {
-            // `security -i` takes the command on stdin; base64 plus a fixed prefix needs no quoting.
-            const encoded = KEYRING_PREFIX + Buffer.from(value, 'utf8').toString('base64');
-            await run('/usr/bin/security', ['-i'], `add-generic-password -U -s ${KEYCHAIN_SERVICE} -a ${KEYCHAIN_ACCOUNT} -w ${encoded}\n`, true);
-            return;
-        }
-        case 'win32':
-            // Base64 on stdin so the bytes reach CredWrite exactly as UTF-8.
-            await runPowerShell(`${WIN_CRED_TYPE}\n[AgCred]::Write('${WIN_TARGET}', '${KEYCHAIN_ACCOUNT}', [Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()))`,
-                Buffer.from(value, 'utf8').toString('base64'), true);
-            return;
-        case 'linux':
-            await run('secret-tool', ['store', '--label', `Password for '${KEYCHAIN_ACCOUNT}' on '${KEYCHAIN_SERVICE}'`,
-                'service', KEYCHAIN_SERVICE, 'username', KEYCHAIN_ACCOUNT], value, true);
-            return;
-        default:
-            throw new Error(`no credential store support on ${process.platform}`);
-    }
+export function writeKeyringRaw(value: string): Promise<void> {
+    return writeKeyringEntry(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, value);
 }
 
 export async function readKeychainJson(): Promise<Record<string, unknown> | null> {
@@ -118,68 +88,6 @@ export async function readKeychainJson(): Promise<Record<string, unknown> | null
 
 export function writeKeychainJson(value: Record<string, unknown>): Promise<void> {
     return writeKeyringRaw(JSON.stringify(value));
-}
-
-const WIN_TARGET = `${KEYCHAIN_SERVICE}:${KEYCHAIN_ACCOUNT}`;
-
-/** CredReadW / CredWriteW, as go-keyring's wincred backend calls them (generic, persist local machine). */
-const WIN_CRED_TYPE = `Add-Type -TypeDefinition @"
-using System; using System.Runtime.InteropServices;
-public static class AgCred {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment;
-    public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten; public int CredentialBlobSize;
-    public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes;
-    public string TargetAlias; public string UserName; }
-  [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
-  static extern bool CredRead(string target, int type, int flags, out IntPtr cred);
-  [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
-  static extern bool CredWrite(ref CREDENTIAL cred, int flags);
-  [DllImport("advapi32.dll")] static extern void CredFree(IntPtr p);
-  public static string Read(string target) {
-    IntPtr p; if (!CredRead(target, 1, 0, out p)) return null;
-    try { var c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
-      var b = new byte[c.CredentialBlobSize]; Marshal.Copy(c.CredentialBlob, b, 0, b.Length);
-      return Convert.ToBase64String(b); } finally { CredFree(p); } }
-  public static void Write(string target, string user, byte[] blob) {
-    var c = new CREDENTIAL(); c.Type = 1; c.TargetName = target; c.UserName = user; c.Persist = 2;
-    c.CredentialBlobSize = blob.Length; c.CredentialBlob = Marshal.AllocHGlobal(blob.Length);
-    try { Marshal.Copy(blob, 0, c.CredentialBlob, blob.Length);
-      if (!CredWrite(ref c, 0)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
-    finally { Marshal.FreeHGlobal(c.CredentialBlob); } }
-}
-"@`;
-
-/**
- * Run a command, optionally feeding stdin. Resolves stdout, or null on a
- * non-zero exit; with `strict`, rejects instead (and on any stderr).
- */
-function run(cmd: string, args: string[], stdin?: string, strict = false, stderrIsError = true): Promise<string | null> {
-    return new Promise((resolve, reject) => {
-        const p = spawn(cmd, args, { windowsHide: true });
-        let stdout = '', stderr = '';
-        const timer = setTimeout(() => p.kill(), 20_000);
-        p.stdout.on('data', d => { stdout += d; });
-        p.stderr.on('data', d => { stderr += d; });
-        p.on('error', e => { clearTimeout(timer); strict ? reject(e) : resolve(null); });
-        p.on('close', code => {
-            clearTimeout(timer);
-            if (code === 0 && !(strict && stderrIsError && stderr.trim())) return resolve(stdout);
-            strict ? reject(new Error(`${path.basename(cmd)} exited ${code}: ${stderr.trim()}`)) : resolve(null);
-        });
-        p.stdin.end(stdin ?? '');
-    });
-}
-
-/**
- * PowerShell with the script passed encoded, leaving stdin free for the
- * secret. Failures surface as a non-zero exit; stderr alone is not trusted,
- * since PowerShell writes progress records there when output is redirected.
- */
-function runPowerShell(script: string, stdin?: string, strict = false): Promise<string | null> {
-    const full = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'\n${script}`;
-    const encoded = Buffer.from(full, 'utf16le').toString('base64');
-    return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], stdin, strict, false);
 }
 
 /** Account the keychain item names — what a restarted hub will come up on. */

@@ -175,8 +175,9 @@ export async function findLSEndpoints(): Promise<LsEndpoint[]> {
     try {
         let lines: string[];
         if (isWindows) {
-            // Emit "PID <args>" so the same parser works on both platforms.
-            const ps = `powershell -NoProfile -Command "Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like '*${LS_PROCESS_GREP}*' -or $_.CommandLine -like '*${WIN_HUB_MARK}*' } | ForEach-Object { ($_.ProcessId.ToString() + ' ' + $_.CommandLine) }"`;
+            // Emit "PID <args>" so the same parser works on both platforms,
+            // dropping orphaned hubs whose parent process is already gone.
+            const ps = `powershell -NoProfile -Command "$all = Get-CimInstance Win32_Process; $live = @{}; foreach ($x in $all) { $live[$x.ProcessId] = $true }; $all | Where-Object { $_.CommandLine -like '*${LS_PROCESS_GREP}*' -or ($_.CommandLine -like '*${WIN_HUB_MARK}*' -and $_.ParentProcessId -and $live.ContainsKey($_.ParentProcessId)) } | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }"`;
             try {
                 const { stdout } = await execAsync(ps, { timeout: PROCESS_EXEC_TIMEOUT_MS });
                 lines = stdout.split('\n').map(l => l.trim()).filter(Boolean);

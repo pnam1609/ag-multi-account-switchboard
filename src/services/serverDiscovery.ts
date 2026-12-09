@@ -48,6 +48,10 @@ export class ServerDiscoveryService {
                 // If no match found, fall through to all candidates (cold start)
             }
 
+            // Prefer the hub/server spawned by this extension host (ppid === process.pid)
+            // so Antigravity IDE and VS Code opening the same workspace each talk to their own hub.
+            candidates.sort((a, b) => Number(b.ppid === process.pid) - Number(a.ppid === process.pid));
+
             for (const cand of candidates) {
                 const ports = await this.portsOf(cand);
                 log.diag(`discover: pid=${cand.pid} → ports: [${ports.join(', ')}]`);
@@ -150,18 +154,18 @@ export class ServerDiscoveryService {
     }
 
     /** macOS / Linux: use ps to find candidates */
-    private async findCandidatesUnix(): Promise<{ pid: string; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[]> {
+    private async findCandidatesUnix(): Promise<{ pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[]> {
         const { stdout } = await execAsync(
             `ps -A -ww -o pid,ppid,args | grep -E "${SERVER_PROCESS_GREP_E}" | grep -v grep`
         );
         return this.parsePsOutput(withoutOrphanHubs(stdout.split('\n')).join('\n'));
     }
 
-    /** Windows: use PowerShell + wmic fallback to find candidates (with PID) */
-    private async findCandidatesWindows(): Promise<{ pid: string; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[]> {
-        // Emit "PID|||CommandLine" per process so we can capture the real PID.
+    /** Windows: use PowerShell + wmic fallback to find candidates (with PID and PPID) */
+    private async findCandidatesWindows(): Promise<{ pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[]> {
+        // Emit "PID|||PPID|||CommandLine" per process, dropping orphaned hubs whose parent is gone.
         // Triple-pipe separator is safe — never appears in process command lines.
-        const ps = `powershell -NoProfile -Command "Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like '*${LS_PROCESS_GREP}*' -or $_.CommandLine -like '*${WIN_HUB_MARK}*' } | ForEach-Object { ($_.ProcessId.ToString() + '|||' + $_.CommandLine) }"`;
+        const ps = `powershell -NoProfile -Command "$all = Get-CimInstance Win32_Process; $live = @{}; foreach ($x in $all) { $live[$x.ProcessId] = $true }; $all | Where-Object { $_.CommandLine -like '*${LS_PROCESS_GREP}*' -or ($_.CommandLine -like '*${WIN_HUB_MARK}*' -and $_.ParentProcessId -and $live.ContainsKey($_.ParentProcessId)) } | ForEach-Object { '{0}|||{1}|||{2}' -f $_.ProcessId, $_.ParentProcessId, $_.CommandLine }"`;
         const wmicFallback = `wmic process where "CommandLine like '%${LS_PROCESS_GREP}%' or CommandLine like '%${WIN_HUB_MARK}%'" get ProcessId,CommandLine /format:csv 2>nul`;
 
         let rawLines: string[] = [];
@@ -193,43 +197,48 @@ export class ServerDiscoveryService {
         }
 
         return rawLines.flatMap(line => {
-            const sepIdx = line.indexOf('|||');
+            const parts = line.split('|||');
             let pid = '0';
+            let ppid: number | undefined;
             let cmdLine = line;
-            if (sepIdx > 0) {
-                const maybePid = line.substring(0, sepIdx).trim();
-                if (/^\d+$/.test(maybePid)) {
-                    pid = maybePid;
-                    cmdLine = line.substring(sepIdx + 3);
-                }
+            if (parts.length >= 3 && /^\d+$/.test(parts[0].trim()) && /^\d+$/.test(parts[1].trim())) {
+                pid = parts[0].trim();
+                ppid = Number(parts[1].trim());
+                cmdLine = parts.slice(2).join('|||');
+            } else if (parts.length >= 2 && /^\d+$/.test(parts[0].trim())) {
+                pid = parts[0].trim();
+                cmdLine = parts.slice(1).join('|||');
             }
             const csrf = csrfFromArgs(cmdLine, pid);
             const wsId = workspaceIdFromArgs(cmdLine);
             const httpsPort = cmdLine.match(/--https_server_port[\s=]+(\d+)/)?.[1];
             const hubPort = cmdLine.match(/--hub-port[\s=]+(\d+)/)?.[1];
             if (csrf) {
-                log.info(`findCandidatesWindows: candidate pid=${pid} wsId=${wsId ?? 'global'} httpsPort=${httpsPort ?? 'none'} hubPort=${hubPort ?? 'none'} csrf=${csrf.substring(0, 8)}...`);
+                log.info(`findCandidatesWindows: candidate pid=${pid} ppid=${ppid ?? '?'} wsId=${wsId ?? 'global'} httpsPort=${httpsPort ?? 'none'} hubPort=${hubPort ?? 'none'} csrf=${csrf.substring(0, 8)}...`);
             }
-            return csrf ? [{ pid, csrfToken: csrf, wsId,
+            return csrf ? [{ pid, ppid, csrfToken: csrf, wsId,
                 httpsPort: httpsPort ? parseInt(httpsPort, 10) : undefined,
                 hubPort: hubPort ? parseInt(hubPort, 10) : undefined }] : [];
         });
     }
 
     /** Parse `ps` stdout into candidates */
-    private parsePsOutput(stdout: string): { pid: string; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[] {
-        const candidates: { pid: string; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[] = [];
+    private parsePsOutput(stdout: string): { pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[] {
+        const candidates: { pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[] = [];
         for (const line of stdout.split('\n')) {
             if (!line.trim()) continue;
-            const pidMatch = line.trim().match(/^(\d+)\s/);
+            const pidMatch = line.trim().match(/^(\d+)\s+(\d+)\s/);
             if (!pidMatch) continue;
-            const csrf = csrfFromArgs(line, pidMatch[1]);
+            const pid = pidMatch[1];
+            const ppid = Number(pidMatch[2]);
+            const csrf = csrfFromArgs(line, pid);
             if (!csrf) continue;
             const wsId = workspaceIdFromArgs(line);
             const httpsPort = line.match(/--https_server_port[\s=]+(\d+)/)?.[1];
             const hubPort = line.match(/--hub-port[\s=]+(\d+)/)?.[1];
             candidates.push({
-                pid: pidMatch[1],
+                pid,
+                ppid,
                 csrfToken: csrf,
                 wsId,
                 httpsPort: httpsPort ? parseInt(httpsPort, 10) : undefined,

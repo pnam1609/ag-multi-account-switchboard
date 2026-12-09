@@ -32,6 +32,7 @@ export async function activate(context: vscode.ExtensionContext) {
     // --- Boot managers ---
     const accountManager = new AccountManager(context);
     accountManager.initialize();
+    context.subscriptions.push(accountManager);
 
     const quotaManager = new QuotaManager(context, accountManager);
 
@@ -198,8 +199,8 @@ export async function activate(context: vscode.ExtensionContext) {
         }),
     );
 
-    // --- React to account changes ---
-    accountManager.onDidChange(() => quotaManager.refresh());
+    // --- React to account changes (bypass cross-window PollLock so synced accounts render immediately) ---
+    accountManager.onDidChange(() => quotaManager.refresh(undefined, { bypassLock: true }));
 
     // --- Start delayed conversation detection ---
     convGuard.startDelayedDetection();
