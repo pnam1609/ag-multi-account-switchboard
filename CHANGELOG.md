@@ -2,6 +2,23 @@
 
 All notable changes to **AG Multi-Account Switchboard** are documented here.
 
+## [3.3.4] — 2026-12-10
+
+### Added — Cross-IDE tracked account synchronization (Antigravity IDE ↔ VS Code)
+
+- **Tracked accounts now sync automatically between Antigravity IDE and VS Code.** Previously each IDE kept its own isolated `globalState` and `SecretStorage`, so accounts added or removed in one IDE never appeared in the other. Account metadata and deletion tombstones are now mirrored in `~/.gemini/ag-switchboard-accounts.json` (no plaintext tokens on disk) while each account's OAuth tokens are stored per-email in the OS credential store (`ag-switchboard:<sha256>`) and mirrored back into local `SecretStorage` for instant polling. Changes sync live across open windows via file watching and bypass the cross-window `PollLock` so panels refresh immediately.
+
+### Fixed — VS Code compatibility & side-by-side multi-IDE switching
+
+- **Account switching in VS Code no longer fails with `antigravityUnifiedStateSync API not available.`** `isAgyMode()` now detects `google.google-antigravity` in VS Code (not only built-in `<appRoot>/extensions/agy` in Antigravity IDE), and `switchAccount()` routes hub-mode switches into `switchAgy()` without requiring Antigravity IDE's proprietary USS API (USS writes are now optional/cosmetic).
+- **Switching in Antigravity IDE no longer hangs on `SWITCHING` when VS Code is also open.** Because VS Code now activates `AgyHubKeeper` in hub mode, both IDEs reconcile their own `agy` hubs automatically. As an extra safeguard when another window does not run `AgyHubKeeper` (e.g. VS Code without this extension), `switchAgy()` now nudges stale foreign hubs via `GetAuthStatus` and falls back to a single `Restart` RPC if the pre-switch PID remains stuck.
+- **Hardened hub discovery, SQLite loading, and Windows restart verification.**
+  - `ServerDiscoveryService` now captures `ppid` and prefers the hub spawned by the current extension host (`ppid === process.pid`), preventing VS Code and Antigravity IDE from latching onto each other's hub when opening the same workspace.
+  - `lsClient.findLSEndpoints()` and `ServerDiscoveryService` filter out orphaned Windows `agy.exe` hubs whose parent process has exited.
+  - `QuotaManager.refresh()` invalidates `cachedServer` immediately when `fetchLocalQuota` fails, avoiding 60 s of `ECONNREFUSED` retries against a closed IDE's port.
+  - Fixed a bug in `switchAgy()`'s `Restart` verification loop that overwrote `own.pid` on the first poll of a freshly spawned hub and could trigger a false rollback; added `agyState.verifyingOwnHub` to prevent `AgyHubKeeper` from racing with `switchAgy()` on the initiating window.
+  - `getSqlite3Module()` now tries `vscode.env.appRoot` of the running host first so VS Code does not depend on Antigravity IDE being installed to load `@vscode/sqlite3`.
+
 ## [3.3.3] — 2026-11-25
 
 ### Fixed — Hubs started by agy 1.5.2 and later are found again (#22, #23, #25 to #36)
