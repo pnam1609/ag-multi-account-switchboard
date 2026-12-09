@@ -102,6 +102,61 @@ export function readAgyIdentity(): string {
     } catch { return ''; }
 }
 
+export interface AgyStoredSession {
+    email: string;
+    accessToken: string;
+    refreshToken: string;
+    expiryTimestamp: number;
+    /** Best-effort timestamp (epoch ms) when this session was written, for tombstone checks. */
+    updatedAt: number;
+}
+
+/**
+ * Read the currently signed-in Antigravity 2.6+ OAuth session from the OS
+ * credential store (what hubs read first) with fallback to AGY_TOKEN_FILE.
+ * Returns null if absent or missing a refresh token.
+ */
+export async function readAgyStoredSession(): Promise<AgyStoredSession | null> {
+    let fileDoc: Record<string, unknown> | null = null;
+    let fileMtime = 0;
+    try {
+        fileMtime = fs.statSync(AGY_TOKEN_FILE).mtimeMs;
+        fileDoc = JSON.parse(fs.readFileSync(AGY_TOKEN_FILE, 'utf8'));
+    } catch { /* absent or unreadable */ }
+
+    const keychainDoc = await readKeychainJson();
+    const doc = (keychainDoc && keychainDoc.token) ? keychainDoc : fileDoc;
+    if (!doc || typeof doc !== 'object') return null;
+
+    const email = typeof doc.id_token_email === 'string' ? doc.id_token_email.trim() : '';
+    const tok = doc.token && typeof doc.token === 'object' ? doc.token as Record<string, unknown> : null;
+    const accessToken = typeof tok?.access_token === 'string' ? tok.access_token : '';
+    const refreshToken = typeof tok?.refresh_token === 'string' ? tok.refresh_token : '';
+    if (!email || !email.includes('@') || !refreshToken) return null;
+
+    let expiryTimestamp = 0;
+    if (typeof tok?.expiry === 'string') {
+        const parsed = Date.parse(tok.expiry);
+        if (!Number.isNaN(parsed)) expiryTimestamp = Math.floor(parsed / 1000);
+    }
+    if (!expiryTimestamp && typeof tok?.expires_in === 'number') {
+        expiryTimestamp = Math.floor(Date.now() / 1000) + Math.max(0, Math.floor(tok.expires_in));
+    }
+
+    const fileEmail = typeof fileDoc?.id_token_email === 'string' ? fileDoc.id_token_email.trim().toLowerCase() : '';
+    let updatedAt: number;
+    if (fileMtime > 0 && fileEmail === email.toLowerCase()) {
+        updatedAt = fileMtime;
+    } else if (expiryTimestamp > 0) {
+        // Approximate issue time (~1h before expiry) when keychain differs from file.
+        updatedAt = Math.max(0, (expiryTimestamp - 3600) * 1000);
+    } else {
+        updatedAt = Date.now();
+    }
+
+    return { email, accessToken, refreshToken, expiryTimestamp, updatedAt };
+}
+
 /** RFC3339 with the local offset, the way Go's time.Time marshals. */
 function rfc3339Local(ms: number): string {
     const d = new Date(ms);

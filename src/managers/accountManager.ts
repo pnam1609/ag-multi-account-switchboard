@@ -5,6 +5,7 @@ import { SECRETS_PREFIX, ACCOUNTS_LIST_KEY, TOKEN_REFRESH_BUFFER_SECS } from '..
 import { GoogleAuthService } from '../services/googleAuth';
 import { QuotaApiService } from '../services/quotaApi';
 import { SharedAccountStore } from '../services/accountSync';
+import { isAgyMode, readAgyIdentity, readAgyStoredSession } from '../services/agyAuth';
 import { createLogger } from '../utils/logger';
 
 const log = createLogger('AccountManager');
@@ -16,6 +17,7 @@ export class AccountManager implements vscode.Disposable {
     private quotaCache = new Map<string, AccountQuota>();
     private syncInFlight = false;
     private syncQueued = false;
+    private captureInFlight: Promise<boolean> | null = null;
 
     private _onDidChange = new vscode.EventEmitter<void>();
     public readonly onDidChange = this._onDidChange.event;
@@ -33,7 +35,9 @@ export class AccountManager implements vscode.Disposable {
     async initialize(): Promise<void> {
         this.accounts = this.context.globalState.get<TrackedAccount[]>(ACCOUNTS_LIST_KEY, []);
         this.sharedStore.startWatching(() => { void this.syncWithSharedStore(); });
-        void this.syncWithSharedStore();
+        void this.syncWithSharedStore()
+            .then(() => this.captureActiveAgyAccount({ forceKeychain: true }))
+            .catch(e => log.warn('startup sync/capture failed:', (e as Error)?.message));
     }
 
     dispose(): void {
@@ -84,6 +88,98 @@ export class AccountManager implements vscode.Disposable {
 
     getAccounts(): TrackedAccount[] {
         return [...this.accounts];
+    }
+
+    hasAccount(email: string): boolean {
+        const target = email.trim().toLowerCase();
+        return !!target && this.accounts.some(a => a.email.toLowerCase() === target);
+    }
+
+    /**
+     * Auto-save the account currently signed into Antigravity 2.6+ (via native
+     * IDE sign-in) so switching to another account never loses it.
+     *
+     * Respects explicit deletion tombstones in the shared manifest so removed
+     * accounts are not resurrected unless re-authenticated after removal.
+     * Returns true if a new account was captured and saved.
+     */
+    async captureActiveAgyAccount(opts: { expectedEmail?: string; forceKeychain?: boolean } = {}): Promise<boolean> {
+        if (!isAgyMode()) return false;
+
+        // Fast path: when we already track the active email, avoid keyring/network I/O.
+        if (!opts.forceKeychain) {
+            const quickEmail = opts.expectedEmail?.trim() || readAgyIdentity();
+            if (quickEmail && this.hasAccount(quickEmail)) return false;
+        }
+
+        if (this.captureInFlight) return this.captureInFlight;
+        this.captureInFlight = this.doCaptureActiveAgyAccount()
+            .catch(e => {
+                log.warn('captureActiveAgyAccount failed:', (e as Error)?.message);
+                return false;
+            })
+            .finally(() => {
+                this.captureInFlight = null;
+            });
+        return this.captureInFlight;
+    }
+
+    private async doCaptureActiveAgyAccount(): Promise<boolean> {
+        const session = await readAgyStoredSession();
+        if (!session) return false;
+
+        const em = session.email.toLowerCase();
+        if (this.hasAccount(em)) return false;
+
+        // Do not resurrect an account the user explicitly deleted unless the
+        // Antigravity token store was updated after the deletion.
+        const removedAt = this.sharedStore.getRemovedAt(em);
+        if (removedAt > 0 && session.updatedAt <= removedAt) {
+            log.info(`captureActiveAgyAccount: skipping tombstoned account ${session.email}`);
+            return false;
+        }
+
+        let accessToken = session.accessToken;
+        let refreshToken = session.refreshToken;
+        let expiryTimestamp = session.expiryTimestamp;
+
+        const refreshNow = async () => {
+            const refreshed = await this.authService.refreshAccessToken(refreshToken);
+            accessToken = refreshed.access_token;
+            refreshToken = refreshed.refresh_token || refreshToken;
+            expiryTimestamp = Math.floor(Date.now() / 1000) + (refreshed.expires_in || 3600);
+        };
+
+        if (!accessToken || Date.now() / 1000 > expiryTimestamp - TOKEN_REFRESH_BUFFER_SECS) {
+            await refreshNow();
+        }
+
+        let userInfo: { email: string; name: string };
+        try {
+            userInfo = await this.authService.fetchUserInfo(accessToken);
+        } catch {
+            // Access token may have been revoked/rotated early — try refreshing once.
+            await refreshNow();
+            userInfo = await this.authService.fetchUserInfo(accessToken);
+        }
+
+        if (!userInfo.email || userInfo.email.toLowerCase() !== em) {
+            log.warn(`captureActiveAgyAccount: token owner (${userInfo.email || 'none'}) differs from stored email (${session.email}) — skipping`);
+            return false;
+        }
+
+        // Another window may have synced this account while we verified with Google.
+        if (this.hasAccount(em)) return false;
+
+        const expiresIn = Math.max(60, expiryTimestamp - Math.floor(Date.now() / 1000));
+        await this.upsertAccount(
+            userInfo.email,
+            userInfo.name,
+            { access_token: accessToken, refresh_token: refreshToken, expires_in: expiresIn },
+            { silent: true },
+        );
+        log.info(`Auto-saved signed-in Antigravity account: ${userInfo.email}`);
+        return true;
     }
 
     getQuotaCache(): Map<string, AccountQuota> {
@@ -341,6 +437,7 @@ export class AccountManager implements vscode.Disposable {
         email: string,
         name: string | undefined,
         tokens: { access_token: string; refresh_token: string; expires_in: number },
+        opts: { silent?: boolean } = {},
     ): Promise<void> {
         const now = Date.now();
         const existing = this.accounts.find(a => a.email.toLowerCase() === email.toLowerCase());
@@ -354,7 +451,9 @@ export class AccountManager implements vscode.Disposable {
                 await this.context.globalState.update(ACCOUNTS_LIST_KEY, this.accounts);
             }
             stored = await this.storeTokens(existing.email, tokens);
-            vscode.window.showInformationMessage(`✅ Token refreshed for ${existing.email}`);
+            if (!opts.silent) {
+                vscode.window.showInformationMessage(`✅ Token refreshed for ${existing.email}`);
+            }
         } else {
             account = {
                 id: crypto.randomBytes(8).toString('hex'),
@@ -365,7 +464,9 @@ export class AccountManager implements vscode.Disposable {
             this.accounts.push(account);
             await this.context.globalState.update(ACCOUNTS_LIST_KEY, this.accounts);
             stored = await this.storeTokens(account.email, tokens);
-            vscode.window.showInformationMessage(`✅ Account added: ${email}`);
+            if (!opts.silent) {
+                vscode.window.showInformationMessage(`✅ Account added: ${email}`);
+            }
         }
 
         const tokenTs = { ...this.context.globalState.get<Record<string, number>>(AccountManager.TOKEN_TS_KEY, {}) };

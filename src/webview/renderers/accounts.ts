@@ -107,6 +107,9 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
             : (a.isPendingTarget
                 ? '<span class="pending-tag" title="Requested — the language server is still on the previous account">SWITCHING</span>'
                 : '');
+        const unsavedBadge = a.isUntracked
+            ? '<span class="stale-tag" title="Signed in via IDE but not yet saved in AG Switchboard">UNSAVED</span>'
+            : '';
         const transitionBadge = a.isTransitioning && a.pendingEmail
             ? '<span class="transition-tag">→ ' + a.pendingEmail + '</span>'
             : '';
@@ -158,7 +161,7 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
         html += '<div class="acct-hdr" data-action="toggle-open">';
         html += '<div class="acct-dot ' + dotCls + '"></div>';
         html += '<div class="acct-info">';
-        html += '<div class="acct-email">' + a.email + ' ' + activeBadge + ' ' + tierBadge + transitionBadge + freshBadge + '</div>';
+        html += '<div class="acct-email">' + a.email + ' ' + activeBadge + ' ' + unsavedBadge + ' ' + tierBadge + transitionBadge + freshBadge + '</div>';
         html += subBlock;
         html += creditsLine;
         html += '</div>';

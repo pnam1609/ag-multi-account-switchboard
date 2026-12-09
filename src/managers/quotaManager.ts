@@ -519,6 +519,13 @@ export class QuotaManager {
             const activeEmail = activeEmailHint ?? await this.getActiveEmail();
             this.lastActiveEmail = activeEmail;
 
+            // If the user signed into a new account via the Antigravity app,
+            // auto-capture it into tracked accounts so switching away never loses it.
+            const liveEmail = localResult?.userStatus?.email || activeEmail;
+            if (isAgyMode() && liveEmail && !this.accountManager.hasAccount(liveEmail)) {
+                void this.accountManager.captureActiveAgyAccount({ expectedEmail: liveEmail });
+            }
+
             log.info(`refresh: ${Date.now() - startTime}ms local=${!!localResult} tracked=${trackedResult.length}`);
 
             if (localResult) {
@@ -684,9 +691,30 @@ export class QuotaManager {
             return null;
         }
 
+        // Before switching away, ensure the currently signed-in Antigravity
+        // account (if logged in natively via the IDE) is saved in Switchboard
+        // so overwriting the credential store does not lose it.
+        const currentEmail = this.lastActiveEmail
+            || this.lastLocalData?.userStatus?.email
+            || (isAgyMode() ? readAgyIdentity() : '');
+        if (isAgyMode() && (!currentEmail || !this.accountManager.hasAccount(currentEmail))) {
+            await this.accountManager.captureActiveAgyAccount({ forceKeychain: true }).catch(() => false);
+        }
+
         if (!opts.skipConfirm) {
+            const activeNow = currentEmail || (isAgyMode() ? readAgyIdentity() : '');
+            const unsavedCurrent = !!activeNow
+                && activeNow.toLowerCase() !== account.email.toLowerCase()
+                && !this.accountManager.hasAccount(activeNow);
             const confirm = await vscode.window.showWarningMessage(
-                `Switch IDE account to ${account.email}?`, { modal: true }, 'Switch',
+                `Switch IDE account to ${account.email}?`,
+                unsavedCurrent
+                    ? {
+                        modal: true,
+                        detail: `Note: Your currently active account (${activeNow}) could not be saved to AG Switchboard and will disappear from the list after switching. Add it with "+" first if you want to switch back later.`,
+                    }
+                    : { modal: true },
+                'Switch',
             );
             if (confirm !== 'Switch') return null;
         }

@@ -139,6 +139,11 @@ export class SharedAccountStore {
         }
     }
 
+    /** Timestamp when an email was explicitly removed, or 0 if not tombstoned. */
+    getRemovedAt(email: string): number {
+        return this.readManifest().removed[email.trim().toLowerCase()] || 0;
+    }
+
     /** Publish one added or refreshed account to the shared keyring + manifest. */
     async pushAccount(account: TrackedAccount, tokens: StoredTokens, tokenUpdatedAt: number): Promise<void> {
         const key = keyringAccountKey(account.email);

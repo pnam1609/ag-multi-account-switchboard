@@ -147,6 +147,9 @@ export function buildAccountCards(
         const isTransitioning = !!(
             switchActive && pendingEmail && localEmail && pendingEmail !== localEmail
         );
+        const isTrackedLocal = !!localEmail && trackedQuotas.some(
+            t => (t.account.email || '').toLowerCase() === localEmail
+        );
 
         cards.push({
             email: status.email || 'active-local',
@@ -171,6 +174,7 @@ export function buildAccountCards(
             isError: false,
             selectedModels,
             isLocal: true,
+            isUntracked: !!localEmail && localEmail !== 'active-local' && !isTrackedLocal,
             dataTimestamp: localDataAt,
         });
     }

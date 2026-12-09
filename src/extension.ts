@@ -51,7 +51,10 @@ export async function activate(context: vscode.ExtensionContext) {
     // --- Antigravity 2.6: keep this window's agent hub on the stored account ---
     let keeper: AgyHubKeeper | undefined;
     if (isAgyMode()) {
-        keeper = new AgyHubKeeper(email => quotaManager.onIdentityChanged(email));
+        keeper = new AgyHubKeeper(
+            email => quotaManager.onIdentityChanged(email),
+            email => { void accountManager.captureActiveAgyAccount({ expectedEmail: email }); },
+        );
         keeper.start();
         context.subscriptions.push(keeper);
         log.info('Antigravity 2.6 hub mode');

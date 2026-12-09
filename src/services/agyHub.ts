@@ -137,7 +137,10 @@ export class AgyHubKeeper implements vscode.Disposable {
     private running = false;
     private again = false;
 
-    constructor(private readonly onRestarted: (email: string) => void) {}
+    constructor(
+        private readonly onRestarted: (email: string) => void,
+        private readonly onStoredIdentitySeen?: (email: string) => void,
+    ) {}
 
     start(): void {
         // The file is replaced by rename, so watch the directory, not the inode.
@@ -216,6 +219,7 @@ export class AgyHubKeeper implements vscode.Disposable {
         try {
             const keychain = await readAgyKeychainIdentity();
             const stored = keychain || readAgyIdentity();
+            if (stored) this.onStoredIdentitySeen?.(stored);
             const hub = await findOwnHub();
             if (!stored || !hub) return;
             const current = await hubIdentity(hub).catch(() => '');

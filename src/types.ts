@@ -89,6 +89,8 @@ export interface AccountCard {
     errorMessage?: string;
     selectedModels: string[];   // status bar toggles (only relevant for local)
     isLocal: boolean;
+    /** True when a local active account is not saved in trackedAccounts yet. */
+    isUntracked?: boolean;
     /** True during account switch — LS hasn't adopted new identity yet */
     isTransitioning?: boolean;
     /** Target email during transition (the email being switched TO) */

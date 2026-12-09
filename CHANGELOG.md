@@ -7,6 +7,7 @@ All notable changes to **AG Multi-Account Switchboard** are documented here.
 ### Added — Cross-IDE tracked account synchronization (Antigravity IDE ↔ VS Code)
 
 - **Tracked accounts now sync automatically between Antigravity IDE and VS Code.** Previously each IDE kept its own isolated `globalState` and `SecretStorage`, so accounts added or removed in one IDE never appeared in the other. Account metadata and deletion tombstones are now mirrored in `~/.gemini/ag-switchboard-accounts.json` (no plaintext tokens on disk) while each account's OAuth tokens are stored per-email in the OS credential store (`ag-switchboard:<sha256>`) and mirrored back into local `SecretStorage` for instant polling. Changes sync live across open windows via file watching and bypass the cross-window `PollLock` so panels refresh immediately.
+- **Auto-capture accounts signed in natively via the Antigravity app.** Accounts signed in through Antigravity IDE's own login UI (rather than `+` in Switchboard) are now automatically verified and saved into tracked accounts and the shared store on startup, on token-file change, and immediately before switching away — preventing the previous account from vanishing after a switch while respecting explicit deletion tombstones. If an active local account cannot be saved (e.g. offline or Antigravity ≤ 2.5), the card displays an `UNSAVED` badge and the switch confirmation dialog warns before overwriting it.
 
 ### Fixed — VS Code compatibility & side-by-side multi-IDE switching
 
