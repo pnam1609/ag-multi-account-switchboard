@@ -7,8 +7,9 @@ import {
     encodeMessage, extractField, extractStringField, stripFieldFromProtobuf,
 } from '../shared/protobuf';
 import { createLogger } from '../utils/logger';
+import { errorMessage } from '../shared/helpers';
 import { tokenFingerprint } from '../utils/tokenFingerprint';
-import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, snapshotAgyStore, restoreAgyStore } from './agyAuth';
+import { isAgyMode, writeAgyToken, readAgyKeychainIdentity, readAgyIdentity, readAgyIdentityAsync, snapshotAgyStore, restoreAgyStore } from './agyAuth';
 import { agyState, describeOwnHub, findOwnHub, hubCall, hubIdentity } from './agyHub';
 import { isLegacyAntigravity, buildSummary } from './ideBuild';
 import { dbExec, dbGet } from '../shared/db';
@@ -394,8 +395,9 @@ export class AccountSwitchService {
             return out;
         };
 
-        const stored = ((await readAgyKeychainIdentity()) || readAgyIdentity()).toLowerCase();
+        const stored = ((await readAgyKeychainIdentity()) || await readAgyIdentityAsync()).toLowerCase();
         const before = await probe();
+        if (generation !== this.switchGeneration) return { confirmed: false, superseded: true };
         if (stored === target && before.length > 0 && before.every(h => h.email === target)) {
             log.info(`${email} is already the account of every hub — nothing to switch`);
             this.scheduleTokenRenewal(refreshToken, expiryTimestamp, email);
@@ -408,6 +410,8 @@ export class AccountSwitchService {
         // it back rather than leave a store the hubs might not be able to read.
         const snapshot = process.platform === 'darwin' ? null : await snapshotAgyStore();
         const beforePids = new Set(before.map(h => h.ep.pid).filter((p): p is string => !!p));
+        const preSwitchOwnPid = (await findOwnHub())?.pid;
+        if (generation !== this.switchGeneration) return { confirmed: false, superseded: true };
 
         const start = Date.now();
         if (snapshot) agyState.verifyingOwnHub = true;
@@ -416,65 +420,25 @@ export class AccountSwitchService {
             log.info(`agy: stored ${email} (was ${stored || 'none'}); hubs [${before.map(h => h.email).join(', ')}]`);
 
             if (snapshot) {
-                const own = await findOwnHub();
-                // If this window has no hub of its own (e.g. VS Code without
-                // google.google-antigravity active) but another hub is running,
-                // verify against that hub instead of aborting as "not found".
-                const verifyHub: { pid: string; port: number; csrf: string; isOwn: boolean } | null = own
-                    ? { ...own, isOwn: true }
-                    : (before[0]?.ep.pid
-                        ? { pid: before[0].ep.pid, port: before[0].ep.port, csrf: before[0].ep.csrf, isOwn: false }
-                        : null);
-                let now = '';
-                if (verifyHub) {
-                    let currentHub = { pid: verifyHub.pid, port: verifyHub.port, csrf: verifyHub.csrf };
-                    await hubCall(currentHub, 'GetAuthStatus').catch(e => log.warn('agy: GetAuthStatus failed:', e?.message));
-                    const t0 = Date.now();
-                    while (Date.now() - t0 < 4_000) {
-                        now = (await hubIdentity(currentHub).catch(() => '')).toLowerCase();
-                        if (now === target) break;
-                        await delay(AccountSwitchService.AGY_POLL_MS);
-                    }
-
-                    // If GetAuthStatus didn't switch the running hub (e.g. agy 1.5.3 or Windows where
-                    // in-process reload is not triggered by GetAuthStatus), trigger Restart RPC.
-                    // The IDE respawns the hub cleanly on the newly stored credentials.
-                    if (now !== target) {
-                        const oldPid = currentHub.pid;
-                        log.info(`agy: hub ${oldPid} stayed on ${now || 'none'} after GetAuthStatus — requesting Restart RPC`);
-                        await hubCall(currentHub, 'Restart').catch(() => { /* exits mid-reply */ });
-                        const tRestart = Date.now();
-                        while (Date.now() - tRestart < 8_000) {
-                            await delay(AccountSwitchService.AGY_POLL_MS);
-                            if (verifyHub.isOwn) {
-                                const freshOwn = await findOwnHub();
-                                if (freshOwn && freshOwn.pid !== oldPid) {
-                                    currentHub = freshOwn;
-                                    now = (await hubIdentity(currentHub).catch(() => '')).toLowerCase();
-                                    if (now === target) break;
-                                }
-                            } else {
-                                const freshHubs = await probe();
-                                if (freshHubs.some(h => h.email === target)) {
-                                    now = target;
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                const outcome = await this.verifyHubAdoption(email, target, generation, start, before, probe);
+                if (outcome.status === 'superseded') {
+                    log.info(`agy: verification for ${email} superseded by a newer switch — skipping rollback`);
+                    return { confirmed: false, superseded: true };
                 }
-                if (now !== target) {
-                    log.warn(`agy: ${verifyHub ? `hub ${verifyHub.pid} stayed on ${now || '(no answer)'}` : "this window's hub was not found"} on ${buildSummary()} — restoring the previous account`);
-                    await restoreAgyStore(snapshot).catch(e => log.error('agy: restore failed:', e?.message));
-                    const why = verifyHub ? '' : `\n\n${await describeOwnHub()}`;
+                if (outcome.status === 'failed') {
+                    log.warn(`agy: ${outcome.found ? `hub ${outcome.pid} stayed on ${outcome.lastSeen || '(no answer)'}` : "this window's hub was not found"} on ${buildSummary()} — restoring the previous account`);
+                    await restoreAgyStore(snapshot).catch((e: unknown) => log.error('agy: restore failed:', errorMessage(e)));
+                    const why = outcome.found ? '' : `\n\n${await describeOwnHub()}`;
                     this.offerReport(`Switching accounts is not working on ${buildSummary()} yet. Nothing was changed.`,
-                        `${verifyHub ? 'The hub stayed on its account' : "This window's hub was not found"} after the account was written to the credential store.${why}`);
+                        `${outcome.found ? 'The hub stayed on its account' : "This window's hub was not found"} after the account was written to the credential store.${why}`);
                     return { confirmed: false };
                 }
-                log.info(`agy: ${verifyHub?.isOwn ? "this window's" : 'verified'} hub took ${email} in ${Date.now() - start}ms (${process.platform})`);
             }
         } finally {
-            agyState.verifyingOwnHub = false;
+            // Only clear if we are still the latest switch; a newer switch owns the flag now.
+            if (generation === this.switchGeneration) {
+                agyState.verifyingOwnHub = false;
+            }
         }
 
         // Keep USS in step for anything in the IDE still reading it. The hubs
@@ -484,12 +448,14 @@ export class AccountSwitchService {
                 await uss.OAuthPreferences.setOAuthTokenInfo({
                     accessToken, refreshToken, expiryDateSeconds: expiryTimestamp, tokenType: 'Bearer', isGcpTos: false,
                 });
-            } catch (e: any) { log.warn('agy: USS token write failed:', e?.message); }
+            } catch (e: unknown) { log.warn('agy: USS token write failed:', errorMessage(e)); }
         }
 
         agyState.switching = true;
         try {
             const ownPid = (await findOwnHub())?.pid;
+            const isOwnBefore = (pid?: string) =>
+                pid === ownPid || (preSwitchOwnPid !== undefined && pid === preSwitchOwnPid);
             let noOtherHubsCount = 0;
             const nudgedForeignAt = new Map<string, number>();
             const restartedForeignPids = new Set<string>();
@@ -501,6 +467,7 @@ export class AccountSwitchService {
                     return { confirmed: false, superseded: true };
                 }
                 await delay(AccountSwitchService.AGY_POLL_MS);
+                if (generation !== this.switchGeneration) return { confirmed: false, superseded: true };
                 const hubs = await probe();
                 // This window's hub moves only once the extension host restarts,
                 // which waits for us — so do not wait for it.
@@ -533,8 +500,8 @@ export class AccountSwitchService {
                         if (firstNudge === undefined) {
                             nudgedForeignAt.set(pid, nowMs);
                             log.info(`agy: nudging other hub pid=${pid} (still on ${h.email || 'none'}) with GetAuthStatus`);
-                            void hubCall(hubEp, 'GetAuthStatus').catch(e =>
-                                log.warn(`agy: GetAuthStatus on other hub ${pid} failed:`, e?.message));
+                            void hubCall(hubEp, 'GetAuthStatus').catch((e: unknown) =>
+                                log.warn(`agy: GetAuthStatus on other hub ${pid} failed:`, errorMessage(e)));
                         } else if (
                             elapsed >= AccountSwitchService.AGY_FOREIGN_RESTART_MS
                             && nowMs - firstNudge >= AccountSwitchService.AGY_FOREIGN_NUDGE_GRACE_MS
@@ -552,7 +519,7 @@ export class AccountSwitchService {
                 // (e.g. single window setup, or other hubs have already exited). Only the
                 // Windows/Linux path above verifies its own hub; on macOS an empty probe
                 // means the hubs are still restarting, not that the switch landed.
-                if (snapshot && relevant.length === 0 && (!before.length || before.every(h => h.ep.pid === ownPid))) {
+                if (snapshot && relevant.length === 0 && (!before.length || before.every(h => isOwnBefore(h.ep.pid)))) {
                     noOtherHubsCount++;
                     if (noOtherHubsCount >= 8) { // ~2 seconds of stability
                         log.info(`agy: single hub verified on ${email} after ${Date.now() - start}ms`);
@@ -565,7 +532,9 @@ export class AccountSwitchService {
                 }
             }
         } finally {
-            agyState.switching = false;
+            if (generation === this.switchGeneration) {
+                agyState.switching = false;
+            }
         }
         log.warn(`agy: hubs not all on ${email} after ${AccountSwitchService.AGY_MAX_WAIT_MS}ms on ${buildSummary()}`);
         this.scheduleTokenRenewal(refreshToken, expiryTimestamp, email);
@@ -576,6 +545,87 @@ export class AccountSwitchService {
         this.offerReport(`Switching to ${email} has not reached every window after a minute. ${buildSummary()} may not be supported yet.`,
             'A switch did not reach every window within 60 s.');
         return { confirmed: false };
+    }
+
+    /**
+     * Windows/Linux post-write verification: nudge the hub via GetAuthStatus,
+     * fall back to Restart RPC if needed, and abort immediately if superseded
+     * by a newer switch so we never roll back a newer switch's credentials.
+     */
+    private async verifyHubAdoption(
+        email: string,
+        target: string,
+        generation: number,
+        start: number,
+        before: Array<{ ep: LsEndpoint; email: string; status: Buffer }>,
+        probe: () => Promise<Array<{ ep: LsEndpoint; email: string; status: Buffer }>>,
+    ): Promise<{ status: 'ok' } | { status: 'superseded' } | { status: 'failed'; found: boolean; pid?: string; lastSeen: string }> {
+        const own = await findOwnHub();
+        if (generation !== this.switchGeneration) return { status: 'superseded' };
+
+        // If this window has no hub of its own (e.g. VS Code without
+        // google.google-antigravity active) but another hub is running,
+        // verify against that hub instead of aborting as "not found".
+        const verifyHub: { pid: string; port: number; csrf: string; isOwn: boolean } | null = own
+            ? { ...own, isOwn: true }
+            : (before[0]?.ep.pid
+                ? { pid: before[0].ep.pid, port: before[0].ep.port, csrf: before[0].ep.csrf, isOwn: false }
+                : null);
+
+        if (!verifyHub) {
+            return { status: 'failed', found: false, lastSeen: '' };
+        }
+
+        let currentHub = { pid: verifyHub.pid, port: verifyHub.port, csrf: verifyHub.csrf };
+        await hubCall(currentHub, 'GetAuthStatus').catch((e: unknown) =>
+            log.warn('agy: GetAuthStatus failed:', errorMessage(e)));
+
+        let now = '';
+        const t0 = Date.now();
+        while (Date.now() - t0 < 4_000) {
+            if (generation !== this.switchGeneration) return { status: 'superseded' };
+            now = (await hubIdentity(currentHub).catch(() => '')).toLowerCase();
+            if (now === target) {
+                log.info(`agy: ${verifyHub.isOwn ? "this window's" : 'verified'} hub took ${email} in ${Date.now() - start}ms (${process.platform})`);
+                return { status: 'ok' };
+            }
+            await delay(AccountSwitchService.AGY_POLL_MS);
+        }
+
+        if (generation !== this.switchGeneration) return { status: 'superseded' };
+
+        // If GetAuthStatus didn't switch the running hub (e.g. agy 1.5.3 or Windows where
+        // in-process reload is not triggered by GetAuthStatus), trigger Restart RPC.
+        const oldPid = currentHub.pid;
+        log.info(`agy: hub ${oldPid} stayed on ${now || 'none'} after GetAuthStatus — requesting Restart RPC`);
+        await hubCall(currentHub, 'Restart').catch(() => { /* exits mid-reply */ });
+
+        const tRestart = Date.now();
+        while (Date.now() - tRestart < 8_000) {
+            if (generation !== this.switchGeneration) return { status: 'superseded' };
+            await delay(AccountSwitchService.AGY_POLL_MS);
+            if (generation !== this.switchGeneration) return { status: 'superseded' };
+            if (verifyHub.isOwn) {
+                const freshOwn = await findOwnHub();
+                if (freshOwn && freshOwn.pid !== oldPid) {
+                    currentHub = freshOwn;
+                    now = (await hubIdentity(currentHub).catch(() => '')).toLowerCase();
+                    if (now === target) {
+                        log.info(`agy: this window's hub took ${email} in ${Date.now() - start}ms (${process.platform})`);
+                        return { status: 'ok' };
+                    }
+                }
+            } else {
+                const freshHubs = await probe();
+                if (freshHubs.some(h => h.email === target)) {
+                    log.info(`agy: verified hub took ${email} in ${Date.now() - start}ms (${process.platform})`);
+                    return { status: 'ok' };
+                }
+            }
+        }
+
+        if (generation !== this.switchGeneration) return { status: 'superseded' };
+        return { status: 'failed', found: true, pid: verifyHub.pid, lastSeen: now };
     }
 
     /** Warning with a button that opens an issue prefilled with the build (no account data). */

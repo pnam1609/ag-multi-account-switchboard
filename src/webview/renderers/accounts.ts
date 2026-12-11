@@ -4,7 +4,7 @@
  * is done in quotaManager.buildAccountCards() on the extension host side.
  */
 
-import { dotClass, fillClass, timeLeft, shortModelName, shortTierName, fmtNum } from '../../shared/helpers';
+import { dotClass, fillClass, timeLeft, shortModelName, shortTierName, fmtNum, escHtml } from '../../shared/helpers';
 
 // SVG icon constants for tracked account action buttons
 const SWITCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="M16 21l4-4-4-4"/><path d="M20 17H4"/></svg>';
@@ -93,12 +93,15 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
         const dotCls = a.isError ? 'x' : dotClass(minPct);
         const openCls = wasOpen ? ' open' : '';
 
+        const safeEmail = escHtml(String(a.email ?? ''));
+        const safeTrackingId = a.trackingId ? escHtml(String(a.trackingId)) : '';
+
         // Action buttons: only for tracked (non-local) accounts
-        const actionBtns = a.trackingId
+        const actionBtns = safeTrackingId
             ? '<div class="acct-actions">'
-              + '<button class="acct-switch" title="Switch IDE to this account" data-action="switch-account" data-id="' + a.trackingId + '">' + SWITCH_SVG + '</button>'
-              + '<button class="acct-key" title="Copy Token" data-action="copy-token" data-id="' + a.trackingId + '">' + KEY_SVG + '</button>'
-              + '<button class="acct-del" title="Remove" data-action="remove-account" data-id="' + a.trackingId + '">' + TRASH_SVG + '</button>'
+              + '<button class="acct-switch" title="Switch IDE to this account" data-action="switch-account" data-id="' + safeTrackingId + '">' + SWITCH_SVG + '</button>'
+              + '<button class="acct-key" title="Copy Token" data-action="copy-token" data-id="' + safeTrackingId + '">' + KEY_SVG + '</button>'
+              + '<button class="acct-del" title="Remove" data-action="remove-account" data-id="' + safeTrackingId + '">' + TRASH_SVG + '</button>'
               + '</div>'
             : '';
 
@@ -111,9 +114,9 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
             ? '<span class="stale-tag" title="Signed in via IDE but not yet saved in AG Switchboard">UNSAVED</span>'
             : '';
         const transitionBadge = a.isTransitioning && a.pendingEmail
-            ? '<span class="transition-tag">→ ' + a.pendingEmail + '</span>'
+            ? '<span class="transition-tag">→ ' + escHtml(String(a.pendingEmail)) + '</span>'
             : '';
-        const tierBadge = a.tierName ? '<span class="tier-tag">' + shortTierName(a.tierName) + '</span>' : '';
+        const tierBadge = a.tierName ? '<span class="tier-tag">' + escHtml(shortTierName(a.tierName)) + '</span>' : '';
         const freshBadge = freshnessBadge(a.dataTimestamp, a.isError);
 
         // Credits as pill badges
@@ -135,7 +138,7 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
         // Pinned or bottleneck for collapsed view
         let subBlock = '';
         if (a.isError) {
-            subBlock = '<div class="acct-sub"><span style="color:var(--error)">\u26a0 ' + (a.errorMessage || 'Error') + '</span></div>';
+            subBlock = '<div class="acct-sub"><span style="color:var(--error)">\u26a0 ' + escHtml(String(a.errorMessage || 'Error')) + '</span></div>';
         } else {
             const pinnedLabel = pinnedModels[a.email];
             const displayModel = pinnedLabel
@@ -143,12 +146,12 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
                 ? (a.models.find((m: any) => m.label === pinnedLabel) || a.bottleneck)
                 : a.bottleneck;
             if (displayModel) {
-                const bnLabel = displayModel.label || shortModelName(displayModel.id);
+                const bnLabel = escHtml(String(displayModel.label || shortModelName(displayModel.id)));
                 const pctCls = fillClass(displayModel.pct);
-                const tl = timeLeft(displayModel.resetTime);
+                const tl = escHtml(timeLeft(displayModel.resetTime));
                 subBlock = '<div class="acct-sub">'
                     + '<span class="bn-model">' + bnLabel + '</span> \u00b7 '
-                    + '<span class="bn-pct ' + pctCls + '">' + displayModel.pct + '%</span>'
+                    + '<span class="bn-pct ' + pctCls + '">' + Number(displayModel.pct) + '%</span>'
                     + (tl ? ' <span class="bn-sep">\u00b7</span> ' + tl : '')
                     + '</div>';
             } else {
@@ -157,11 +160,11 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
         }
 
         const activeCls = a.isActive ? ' acct-active' : '';
-        html += '<div class="acct' + activeCls + openCls + '" data-email="' + a.email + '">';
+        html += '<div class="acct' + activeCls + openCls + '" data-email="' + safeEmail + '">';
         html += '<div class="acct-hdr" data-action="toggle-open">';
         html += '<div class="acct-dot ' + dotCls + '"></div>';
         html += '<div class="acct-info">';
-        html += '<div class="acct-email">' + a.email + ' ' + activeBadge + ' ' + unsavedBadge + ' ' + tierBadge + transitionBadge + freshBadge + '</div>';
+        html += '<div class="acct-email">' + safeEmail + ' ' + activeBadge + ' ' + unsavedBadge + ' ' + tierBadge + transitionBadge + freshBadge + '</div>';
         html += subBlock;
         html += creditsLine;
         html += '</div>';
@@ -174,36 +177,40 @@ export function renderAll(cards: any[], pinnedModels: Record<string, string>): v
         if (a.models.length > 0) {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             for (const m of a.models as any[]) {
-                const fCls = fillClass(m.pct);
-                const mTl = timeLeft(m.resetTime);
+                const pctNum = Math.max(0, Math.min(100, Number(m.pct) || 0));
+                const fCls = fillClass(pctNum);
+                const mTl = escHtml(timeLeft(m.resetTime));
                 const acctKey = a.email;
                 const isPinned = pinnedModels[acctKey] === m.label;
                 const starCls = isPinned ? 'star-btn pinned' : 'star-btn';
                 const starIcon = isPinned ? '\u2605' : '\u2606';
-                const safeModelId = encodeURIComponent(m.label);
+                const safeModelId = encodeURIComponent(String(m.label ?? ''));
+                const safeLabel = escHtml(String(m.label ?? ''));
+                const safeId = escHtml(String(m.id ?? ''));
                 html += '<div class="m-item">';
-                html += '<button class="' + starCls + '" title="Pin to collapsed view" data-action="pin-model" data-account-key="' + acctKey + '" data-model-id="' + safeModelId + '">'
+                html += '<button class="' + starCls + '" title="Pin to collapsed view" data-action="pin-model" data-account-key="' + safeEmail + '" data-model-id="' + safeModelId + '">'
                     + starIcon + '</button>';
                 html += '<div class="m-content">';
                 html += '<div class="m-top">';
-                html += '<span class="m-label">' + m.label + '</span>';
+                html += '<span class="m-label">' + safeLabel + '</span>';
                 if (m.tiers && m.tiers.length > 1) {
-                    html += '<span class="m-tiers" title="' + m.tiers.join(' / ') + ' share one quota pool">'
-                        + m.tiers.map((t: string) => t === 'Extra Low' ? 'XL' : t.charAt(0)).join('·') + '</span>';
+                    const tiersArr = (m.tiers as string[]).map(t => String(t));
+                    html += '<span class="m-tiers" title="' + escHtml(tiersArr.join(' / ')) + ' share one quota pool">'
+                        + escHtml(tiersArr.map(t => t === 'Extra Low' ? 'XL' : t.charAt(0)).join('·')) + '</span>';
                 }
                 html += '<div class="m-right">';
-                html += '<span class="m-pct">' + m.pct + '%</span>';
+                html += '<span class="m-pct">' + pctNum + '%</span>';
                 if (m.isLocal) {
                     const chk = a.selectedModels.includes(m.id) ? ' checked' : '';
-                    html += '<label class="sb-t" title="Status Bar"><input type="checkbox" data-id="' + m.id + '" data-action="toggle-model"' + chk + '><span class="sb-s"></span></label>';
+                    html += '<label class="sb-t" title="Status Bar"><input type="checkbox" data-id="' + safeId + '" data-action="toggle-model"' + chk + '><span class="sb-s"></span></label>';
                 }
                 html += '</div></div>';
-                html += '<div class="m-track"><div class="m-fill ' + fCls + '" style="width:' + m.pct + '%"></div></div>';
+                html += '<div class="m-track"><div class="m-fill ' + fCls + '" style="width:' + pctNum + '%"></div></div>';
                 if (mTl) html += '<div class="m-reset-inline">Reset ' + mTl + '</div>';
                 html += '</div></div>';
             }
         } else if (a.isError) {
-            html += '<div class="acct-err">\u26a0 ' + (a.errorMessage || 'Connection error') + '</div>';
+            html += '<div class="acct-err">\u26a0 ' + escHtml(String(a.errorMessage || 'Connection error')) + '</div>';
         } else {
             html += '<div class="acct-err" style="color:var(--muted)">No quota data available</div>';
         }

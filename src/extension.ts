@@ -14,6 +14,8 @@ import { DevControl } from './dev/devControl';
 import { buildSummary, isLegacyAntigravity } from './services/ideBuild';
 import { AgyHubKeeper } from './services/agyHub';
 import { isAgyMode } from './services/agyAuth';
+import { disposeKeyringProcesses } from './services/keyring';
+import { errorMessage } from './shared/helpers';
 import { callLsJson } from './utils/lsClient';
 import { initLogger, createLogger, setFileSink, setDiagSink } from './utils/logger';
 
@@ -31,8 +33,12 @@ export async function activate(context: vscode.ExtensionContext) {
 
     // --- Boot managers ---
     const accountManager = new AccountManager(context);
-    accountManager.initialize();
-    context.subscriptions.push(accountManager);
+    void accountManager.initialize().catch((err: unknown) =>
+        log.warn('AccountManager init failed:', errorMessage(err)));
+    context.subscriptions.push(
+        accountManager,
+        { dispose: () => disposeKeyringProcesses() },
+    );
 
     const quotaManager = new QuotaManager(context, accountManager);
 
@@ -203,7 +209,12 @@ export async function activate(context: vscode.ExtensionContext) {
     );
 
     // --- React to account changes (bypass cross-window PollLock so synced accounts render immediately) ---
-    accountManager.onDidChange(() => quotaManager.refresh(undefined, { bypassLock: true }));
+    context.subscriptions.push(
+        accountManager.onDidChange(() => {
+            void quotaManager.refresh(undefined, { bypassLock: true }).catch((err: unknown) =>
+                log.warn('refresh after account change failed:', errorMessage(err)));
+        }),
+    );
 
     // --- Start delayed conversation detection ---
     convGuard.startDelayedDetection();
@@ -244,4 +255,8 @@ function applyPricingFromSettings(): void {
     if (overrides && typeof overrides === 'object') {
         updatePricing(overrides);
     }
+}
+
+export function deactivate(): void {
+    disposeKeyringProcesses();
 }

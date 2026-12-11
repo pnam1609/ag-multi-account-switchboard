@@ -2,7 +2,9 @@
 .env.*
 *.vsix
 src/**
+docs/**
 out/**/*.map
+out/test/**
 out/webview-types/**
 .vscode-test/**
 node_modules/**

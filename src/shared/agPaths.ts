@@ -329,7 +329,14 @@ export function getSqlite3Module(appRoot?: string): any {
     let resolvedAppRoot = appRoot;
     if (!resolvedAppRoot) {
         try {
-            resolvedAppRoot = (require('vscode').env?.appRoot as string) || undefined;
+            const vsc: unknown = require('vscode');
+            if (typeof vsc === 'object' && vsc !== null) {
+                const env = (vsc as { env?: unknown }).env;
+                if (typeof env === 'object' && env !== null) {
+                    const root = (env as { appRoot?: unknown }).appRoot;
+                    if (typeof root === 'string' && root.length > 0) resolvedAppRoot = root;
+                }
+            }
         } catch { /* outside the extension host (e.g. detached worker) */ }
     }
 

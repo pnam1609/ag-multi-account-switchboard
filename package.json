@@ -82,12 +82,24 @@
         "icon": "$(graph)"
       },
       {
+        "command": "ag.openContextDetail",
+        "title": "AG Switchboard: Open Context Window Detail",
+        "icon": "$(inspect)"
+      },
+      {
         "command": "ag.fixConversations",
         "title": "AG Switchboard: Fix Missing Conversations",
         "icon": "$(wrench)"
       }
     ],
-    "menus": {},
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "ag.removeAccount",
+          "when": "false"
+        }
+      ]
+    },
     "configuration": {
       "title": "AG Switchboard",
       "properties": {
@@ -145,7 +157,7 @@
         "ag-switchboard.diagnosticMode": {
           "type": "boolean",
           "default": false,
-          "description": "Enable verbose file logging to /tmp/ag-ctx-diag.log for troubleshooting. Restart not required."
+          "description": "Enable verbose file logging to ag-ctx-diag.log in the OS temp directory for troubleshooting. Restart not required."
         },
         "ag-switchboard.devControl": {
           "type": "boolean",
@@ -159,6 +171,8 @@
     "compile": "npm run compile:extension && npm run compile:webview",
     "compile:extension": "tsc -p ./tsconfig.extension.json",
     "compile:webview": "node esbuild.webview.mjs",
+    "typecheck": "tsc --noEmit -p ./tsconfig.extension.json && tsc --noEmit -p ./tsconfig.webview.json",
+    "test": "npm run compile:extension && node --test out/test/*.test.js",
     "watch": "tsc -watch -p ./tsconfig.extension.json",
     "watch:webview": "node esbuild.webview.mjs --watch",
     "package": "npm run compile:extension && node esbuild.webview.mjs --production && vsce package",

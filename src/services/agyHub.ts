@@ -35,14 +35,16 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as http from 'http';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
-import { AGY_TOKEN_FILE, readAgyIdentity, readAgyKeychainIdentity } from './agyAuth';
+import { AGY_TOKEN_FILE, readAgyIdentity, readAgyIdentityAsync, readAgyKeychainIdentity } from './agyAuth';
 import { LS_SERVICE_PATH, csrfFromArgs } from '../constants';
 import { readHubDiscovery } from '../shared/agPaths';
+import { errorMessage } from '../shared/helpers';
 import { createLogger } from '../utils/logger';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const log = createLogger('AgyHub');
 
 const RECOVERY_WINDOW_MS = 10 * 60_000;
@@ -68,10 +70,18 @@ interface AgyProcess { pid: string; ppid: number; args: string }
 /** agy processes as "pid ppid args", the same on every platform. */
 async function listAgyProcesses(): Promise<AgyProcess[]> {
     try {
-        const cmd = process.platform === 'win32'
-            ? `powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'agy.exe' } | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.CommandLine }"`
-            : 'ps -A -ww -o pid,ppid,args | grep "agy --hub" | grep -v grep';
-        const { stdout } = await execAsync(cmd, { timeout: 10_000 });
+        const { stdout } = process.platform === 'win32'
+            ? await execFileAsync(
+                'powershell.exe',
+                [
+                    '-NoProfile',
+                    '-NonInteractive',
+                    '-Command',
+                    "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'agy.exe' } | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.CommandLine }",
+                ],
+                { timeout: 10_000, windowsHide: true },
+            )
+            : await execAsync('ps -A -ww -o pid,ppid,args | grep "agy --hub" | grep -v grep', { timeout: 10_000 });
         return stdout.split('\n').flatMap(line => {
             const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
             return m ? [{ pid: m[1], ppid: Number(m[2]), args: m[3] }] : [];
@@ -133,7 +143,10 @@ export async function hubIdentity(hub: HubEndpoint): Promise<string> {
 export class AgyHubKeeper implements vscode.Disposable {
     private readonly rpcRestarts: number[] = [];
     private timer: ReturnType<typeof setTimeout> | null = null;
+    private startupTimer: ReturnType<typeof setTimeout> | null = null;
     private dirWatcher: fs.FSWatcher | null = null;
+    private fileWatchListener: fs.StatsListener | null = null;
+    private disposed = false;
     private running = false;
     private again = false;
 
@@ -143,30 +156,54 @@ export class AgyHubKeeper implements vscode.Disposable {
     ) {}
 
     start(): void {
+        this.disposed = false;
         // The file is replaced by rename, so watch the directory, not the inode.
         try {
             this.dirWatcher = fs.watch(path.dirname(AGY_TOKEN_FILE), (_e, name) => {
-                if (name && name.toString() === path.basename(AGY_TOKEN_FILE)) this.schedule('token file changed');
+                if (!this.disposed && name && name.toString() === path.basename(AGY_TOKEN_FILE)) {
+                    this.schedule('token file changed');
+                }
             });
-        } catch (e) {
-            log.warn('cannot watch token directory:', (e as Error)?.message);
+            this.dirWatcher.on('error', err => {
+                log.warn('token directory watcher error:', errorMessage(err));
+            });
+        } catch (e: unknown) {
+            log.warn('cannot watch token directory:', errorMessage(e));
         }
         // fs.watch can miss events; a slow poll backs it up.
-        fs.watchFile(AGY_TOKEN_FILE, { interval: 2_000 }, () => this.schedule('token file changed (poll)'));
+        this.fileWatchListener = (curr, prev) => {
+            if (!this.disposed && (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size)) {
+                this.schedule('token file changed (poll)');
+            }
+        };
+        fs.watchFile(AGY_TOKEN_FILE, { interval: 2_000 }, this.fileWatchListener);
         // A window opened while the store already changed.
-        setTimeout(() => this.schedule('startup'), 10_000);
+        this.startupTimer = setTimeout(() => {
+            this.startupTimer = null;
+            if (!this.disposed) this.schedule('startup');
+        }, 10_000);
     }
 
     dispose(): void {
-        if (this.timer) clearTimeout(this.timer);
+        this.disposed = true;
+        if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+        if (this.startupTimer) { clearTimeout(this.startupTimer); this.startupTimer = null; }
         this.dirWatcher?.close();
-        fs.unwatchFile(AGY_TOKEN_FILE);
+        this.dirWatcher = null;
+        if (this.fileWatchListener) {
+            fs.unwatchFile(AGY_TOKEN_FILE, this.fileWatchListener);
+            this.fileWatchListener = null;
+        }
     }
 
     /** Ask for a check now, e.g. right after this window wrote the store. */
     schedule(reason: string, delayMs = DEBOUNCE_MS): void {
+        if (this.disposed) return;
         if (this.timer) clearTimeout(this.timer);
-        this.timer = setTimeout(() => { this.timer = null; void this.reconcile(reason); }, delayMs);
+        this.timer = setTimeout(() => {
+            this.timer = null;
+            if (!this.disposed) void this.reconcile(reason);
+        }, delayMs);
     }
 
     /**
@@ -207,6 +244,7 @@ export class AgyHubKeeper implements vscode.Disposable {
     }
 
     private async reconcile(reason: string): Promise<void> {
+        if (this.disposed) return;
         if (this.running) { this.again = true; return; }
         // On Windows/Linux, switchAgy() actively verifies and (if needed)
         // restarts this window's own hub inside its snapshot block. Defer
@@ -218,10 +256,11 @@ export class AgyHubKeeper implements vscode.Disposable {
         this.running = true;
         try {
             const keychain = await readAgyKeychainIdentity();
-            const stored = keychain || readAgyIdentity();
+            const stored = keychain || await readAgyIdentityAsync();
+            if (this.disposed) return;
             if (stored) this.onStoredIdentitySeen?.(stored);
             const hub = await findOwnHub();
-            if (!stored || !hub) return;
+            if (!stored || !hub || this.disposed) return;
             const current = await hubIdentity(hub).catch(() => '');
             if (!current || current.toLowerCase() === stored.toLowerCase()) return;
 
@@ -229,8 +268,9 @@ export class AgyHubKeeper implements vscode.Disposable {
             // credential store entry) only a restart picks up the token file.
             if (keychain && keychain.toLowerCase() === stored.toLowerCase()) {
                 const t0 = Date.now();
-                await hubCall(hub, 'GetAuthStatus').catch(e => log.warn('GetAuthStatus failed:', e?.message));
+                await hubCall(hub, 'GetAuthStatus').catch((e: unknown) => log.warn('GetAuthStatus failed:', errorMessage(e)));
                 while (Date.now() - t0 < AUTH_RELOAD_WAIT_MS) {
+                    if (this.disposed) return;
                     const now = (await hubIdentity(hub).catch(() => '')).toLowerCase();
                     // A newer switch may have landed meanwhile; the queued
                     // reconcile handles it, a restart would not help.
@@ -244,12 +284,14 @@ export class AgyHubKeeper implements vscode.Disposable {
                 log.warn(`${reason}: hub ${hub.pid} still on ${current} ${AUTH_RELOAD_WAIT_MS}ms after GetAuthStatus — restarting it`);
             }
 
-            if (await this.restart(hub, `${reason}: hub ${hub.pid} on ${current}, stored ${stored}`)) this.onRestarted(stored);
-        } catch (e) {
-            log.warn('reconcile failed:', (e as Error)?.message);
+            if (!this.disposed && await this.restart(hub, `${reason}: hub ${hub.pid} on ${current}, stored ${stored}`)) {
+                this.onRestarted(stored);
+            }
+        } catch (e: unknown) {
+            log.warn('reconcile failed:', errorMessage(e));
         } finally {
             this.running = false;
-            if (this.again) { this.again = false; this.schedule('queued'); }
+            if (this.again && !this.disposed) { this.again = false; this.schedule('queued'); }
         }
     }
 }

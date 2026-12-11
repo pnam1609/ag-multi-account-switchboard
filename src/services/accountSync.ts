@@ -9,7 +9,7 @@
  * Storage split (no plaintext secrets on disk):
  *   - ~/.gemini/ag-switchboard-accounts.json
  *       Account metadata (id, email, name, addedAt, tokenUpdatedAt) and
- *       deletion tombstones (removed[emailLower] = timestamp).
+ *       deletion tombstones (removed[emailLower] = { at, refreshFp? }).
  *   - OS Credential Store (service "ag-switchboard", account = sha256(email)[0..32])
  *       One StoredTokens JSON blob (~450 B) per account — stays well below
  *       Windows Credential Manager's 2560-byte per-entry limit regardless of
@@ -24,6 +24,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { StoredTokens, TrackedAccount } from '../types';
+import { errorMessage, isRecord } from '../shared/helpers';
 import {
     deleteKeyringEntry,
     readKeyringEntries,
@@ -46,11 +47,18 @@ export interface SharedAccountEntry {
     tokenUpdatedAt: number;
 }
 
+export interface RemovalTombstone {
+    /** Epoch ms when the account was explicitly removed. */
+    at: number;
+    /** Fingerprint of the deleted account's refresh token (prevents resurrection on routine access_token refresh). */
+    refreshFp?: string;
+}
+
 export interface SharedAccountsManifest {
     version: 1;
     accounts: SharedAccountEntry[];
-    /** Lowercase email -> epoch ms when the account was explicitly removed. */
-    removed: Record<string, number>;
+    /** Lowercase email -> removal tombstone. */
+    removed: Record<string, RemovalTombstone>;
 }
 
 export interface ReconcileResult {
@@ -72,8 +80,13 @@ function emptyManifest(): SharedAccountsManifest {
 function parseStoredTokens(raw: string | undefined | null): StoredTokens | null {
     if (!raw) return null;
     try {
-        const parsed = JSON.parse(raw) as Partial<StoredTokens>;
-        if (typeof parsed.access_token === 'string' && typeof parsed.refresh_token === 'string' && parsed.refresh_token.length > 0) {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isRecord(parsed)) return null;
+        if (
+            typeof parsed.access_token === 'string'
+            && typeof parsed.refresh_token === 'string'
+            && parsed.refresh_token.length > 0
+        ) {
             return {
                 access_token: parsed.access_token,
                 refresh_token: parsed.refresh_token,
@@ -84,64 +97,118 @@ function parseStoredTokens(raw: string | undefined | null): StoredTokens | null 
     return null;
 }
 
+function parseManifestJson(raw: string): SharedAccountsManifest {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+        throw new Error('shared manifest root is not an object');
+    }
+
+    const accounts: SharedAccountEntry[] = [];
+    if (Array.isArray(parsed.accounts)) {
+        for (const item of parsed.accounts) {
+            if (!isRecord(item)) continue;
+            if (typeof item.email !== 'string' || item.email.length === 0 || typeof item.id !== 'string' || item.id.length === 0) {
+                continue;
+            }
+            const addedAt = typeof item.addedAt === 'number' && Number.isFinite(item.addedAt) ? item.addedAt : 0;
+            const tokenUpdatedAt = typeof item.tokenUpdatedAt === 'number' && Number.isFinite(item.tokenUpdatedAt)
+                ? item.tokenUpdatedAt
+                : addedAt;
+            accounts.push({
+                id: item.id,
+                email: item.email,
+                name: typeof item.name === 'string' && item.name.length > 0 ? item.name : item.email,
+                addedAt,
+                tokenUpdatedAt,
+            });
+        }
+    }
+
+    const removed: Record<string, RemovalTombstone> = {};
+    if (isRecord(parsed.removed)) {
+        for (const [k, v] of Object.entries(parsed.removed)) {
+            const key = k.toLowerCase();
+            if (typeof v === 'number' && Number.isFinite(v)) {
+                // Backward-compatible with v3.3.4 initial numeric tombstones
+                removed[key] = { at: v };
+            } else if (isRecord(v) && typeof v.at === 'number' && Number.isFinite(v.at)) {
+                removed[key] = typeof v.refreshFp === 'string' && v.refreshFp.length > 0
+                    ? { at: v.at, refreshFp: v.refreshFp }
+                    : { at: v.at };
+            }
+        }
+    }
+
+    return { version: 1, accounts, removed };
+}
+
+function errCode(err: unknown): string | undefined {
+    return isRecord(err) && typeof err.code === 'string' ? err.code : undefined;
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 export class SharedAccountStore {
     private lastWrittenRaw: string | null = null;
     private dirWatcher: fs.FSWatcher | null = null;
     private watchTimer: ReturnType<typeof setTimeout> | null = null;
-    private watchingFile = false;
+    private fileWatchListener: fs.StatsListener | null = null;
+    private disposed = false;
 
     constructor(
         private readonly manifestPath = SHARED_ACCOUNTS_FILE,
         private readonly keyringService = SYNC_KEYRING_SERVICE,
     ) {}
 
-    readManifest(): SharedAccountsManifest {
-        try {
-            const raw = fs.readFileSync(this.manifestPath, 'utf8');
-            const parsed = JSON.parse(raw) as Partial<SharedAccountsManifest>;
-            const accounts: SharedAccountEntry[] = Array.isArray(parsed.accounts)
-                ? parsed.accounts.filter((a): a is SharedAccountEntry =>
-                    !!a && typeof a.email === 'string' && a.email.length > 0 && typeof a.id === 'string')
-                    .map(a => ({
-                        id: a.id,
-                        email: a.email,
-                        name: typeof a.name === 'string' ? a.name : a.email,
-                        addedAt: typeof a.addedAt === 'number' ? a.addedAt : 0,
-                        tokenUpdatedAt: typeof a.tokenUpdatedAt === 'number' ? a.tokenUpdatedAt : (typeof a.addedAt === 'number' ? a.addedAt : 0),
-                    }))
-                : [];
-            const removed: Record<string, number> = {};
-            if (parsed.removed && typeof parsed.removed === 'object') {
-                for (const [k, v] of Object.entries(parsed.removed)) {
-                    if (typeof v === 'number' && Number.isFinite(v)) {
-                        removed[k.toLowerCase()] = v;
-                    }
+    /**
+     * Read and validate the shared manifest asynchronously.
+     * Returns an empty manifest ONLY on ENOENT; transient EBUSY/EPERM/parse
+     * errors are retried briefly and then thrown so writers never clobber the
+     * shared file with an empty manifest.
+     */
+    async readManifest(): Promise<SharedAccountsManifest> {
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+                const raw = await fs.promises.readFile(this.manifestPath, 'utf8');
+                return parseManifestJson(raw);
+            } catch (err: unknown) {
+                if (errCode(err) === 'ENOENT') {
+                    return emptyManifest();
                 }
+                lastErr = err;
+                if (attempt < 2) await sleep(100);
             }
-            return { version: 1, accounts, removed };
-        } catch {
-            return emptyManifest();
         }
+        throw lastErr;
     }
 
-    private writeManifest(manifest: SharedAccountsManifest): void {
+    private async writeManifest(manifest: SharedAccountsManifest): Promise<void> {
         const dir = path.dirname(this.manifestPath);
-        fs.mkdirSync(dir, { recursive: true });
+        await fs.promises.mkdir(dir, { recursive: true });
         const raw = JSON.stringify(manifest, null, 2);
         const tmp = `${this.manifestPath}.${process.pid}.${Date.now()}.tmp`;
         this.lastWrittenRaw = raw;
         try {
-            fs.writeFileSync(tmp, raw, { mode: 0o600 });
-            fs.renameSync(tmp, this.manifestPath);
+            await fs.promises.writeFile(tmp, raw, { mode: 0o600 });
+            await fs.promises.rename(tmp, this.manifestPath);
         } catch {
-            try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-            fs.writeFileSync(this.manifestPath, raw, { mode: 0o600 });
+            await fs.promises.unlink(tmp).catch(() => { /* ignore */ });
+            await fs.promises.writeFile(this.manifestPath, raw, { mode: 0o600 });
         }
     }
 
-    /** Timestamp when an email was explicitly removed, or 0 if not tombstoned. */
-    getRemovedAt(email: string): number {
-        return this.readManifest().removed[email.trim().toLowerCase()] || 0;
+    /** Removal tombstone for an email, or null if not tombstoned (or unreadable). */
+    async getTombstone(email: string): Promise<RemovalTombstone | null> {
+        try {
+            const manifest = await this.readManifest();
+            return manifest.removed[email.trim().toLowerCase()] ?? null;
+        } catch (err: unknown) {
+            log.warn('getTombstone read failed:', errorMessage(err));
+            return null;
+        }
     }
 
     /** Publish one added or refreshed account to the shared keyring + manifest. */
@@ -151,7 +218,7 @@ export class SharedAccountStore {
         // watcher never observes a manifest entry whose keyring secret is missing.
         await writeKeyringEntry(this.keyringService, key, JSON.stringify(tokens));
 
-        const manifest = this.readManifest();
+        const manifest = await this.readManifest();
         const em = account.email.toLowerCase();
         delete manifest.removed[em];
 
@@ -168,20 +235,20 @@ export class SharedAccountStore {
         } else {
             manifest.accounts.push(entry);
         }
-        this.writeManifest(manifest);
+        await this.writeManifest(manifest);
         log.info(`pushed account ${account.email} to shared store`);
     }
 
     /** Remove an account from the shared keyring + record a tombstone in the manifest. */
-    async removeAccount(email: string, removedAt = Date.now()): Promise<void> {
+    async removeAccount(email: string, removedAt = Date.now(), refreshFp?: string): Promise<void> {
         const em = email.toLowerCase();
-        await deleteKeyringEntry(this.keyringService, keyringAccountKey(em)).catch(e =>
-            log.warn(`failed to delete keyring entry for ${email}:`, (e as Error)?.message));
+        await deleteKeyringEntry(this.keyringService, keyringAccountKey(em)).catch((e: unknown) =>
+            log.warn(`failed to delete keyring entry for ${email}:`, errorMessage(e)));
 
-        const manifest = this.readManifest();
+        const manifest = await this.readManifest();
         manifest.accounts = manifest.accounts.filter(a => a.email.toLowerCase() !== em);
-        manifest.removed[em] = removedAt;
-        this.writeManifest(manifest);
+        manifest.removed[em] = refreshFp ? { at: removedAt, refreshFp } : { at: removedAt };
+        await this.writeManifest(manifest);
         log.info(`removed account ${email} from shared store`);
     }
 
@@ -190,13 +257,13 @@ export class SharedAccountStore {
      * shared manifest + OS keyring.
      */
     async reconcile(
-        localAccounts: TrackedAccount[],
+        localAccounts: readonly TrackedAccount[],
         localTokenTsInput: Record<string, number>,
         readLocalTokens: (email: string) => Promise<string | undefined>,
         writeLocalTokens: (email: string, rawJson: string) => Promise<void>,
         deleteLocalTokens: (email: string) => Promise<void>,
     ): Promise<ReconcileResult> {
-        const manifest = this.readManifest();
+        const manifest = await this.readManifest();
         const sharedByEmail = new Map<string, SharedAccountEntry>();
         for (const a of manifest.accounts) {
             sharedByEmail.set(a.email.toLowerCase(), a);
@@ -206,6 +273,9 @@ export class SharedAccountStore {
         for (const a of localAccounts) {
             localByEmail.set(a.email.toLowerCase(), a);
         }
+
+        // Batch-read all local secrets upfront instead of awaiting sequentially in the loop.
+        const localRawList = await Promise.all(localAccounts.map(a => readLocalTokens(a.email)));
 
         const nextTokenTs: Record<string, number> = { ...localTokenTsInput };
         let tokenTsChanged = false;
@@ -217,10 +287,12 @@ export class SharedAccountStore {
 
         // 1. Inspect local accounts against shared manifest & tombstones
         const keptLocal: TrackedAccount[] = [];
-        for (const local of localAccounts) {
+        for (let i = 0; i < localAccounts.length; i++) {
+            const local = localAccounts[i];
+            const rawLocal = localRawList[i];
             const em = local.email.toLowerCase();
             const shared = sharedByEmail.get(em);
-            const removedAt = manifest.removed[em] || 0;
+            const removedAt = manifest.removed[em]?.at ?? 0;
 
             if (!shared && removedAt > local.addedAt) {
                 // Explicitly removed in another IDE after it was added here
@@ -234,7 +306,6 @@ export class SharedAccountStore {
 
             if (!shared) {
                 // Exists locally, not yet in shared store (initial migration or offline add)
-                const rawLocal = await readLocalTokens(local.email);
                 const parsedLocal = parseStoredTokens(rawLocal);
                 if (parsedLocal && rawLocal) {
                     const ts = nextTokenTs[em] || local.addedAt || Date.now();
@@ -257,7 +328,6 @@ export class SharedAccountStore {
 
             // Exists in both local and shared
             const localTs = nextTokenTs[em] || 0;
-            const rawLocal = await readLocalTokens(local.email);
             const hasValidLocal = parseStoredTokens(rawLocal) !== null;
 
             if (!hasValidLocal || shared.tokenUpdatedAt > localTs) {
@@ -294,10 +364,10 @@ export class SharedAccountStore {
                     toPush.map(p => ({ account: p.key, value: p.tokensJson })),
                 );
                 // Re-read right before writing to preserve concurrent edits from other IDEs
-                const fresh = this.readManifest();
+                const fresh = await this.readManifest();
                 for (const p of toPush) {
                     const em = p.email.toLowerCase();
-                    if ((fresh.removed[em] || 0) > p.entry.addedAt) continue;
+                    if ((fresh.removed[em]?.at ?? 0) > p.entry.addedAt) continue;
                     delete fresh.removed[em];
                     const idx = fresh.accounts.findIndex(a => a.email.toLowerCase() === em);
                     if (idx >= 0) {
@@ -308,10 +378,10 @@ export class SharedAccountStore {
                         fresh.accounts.push(p.entry);
                     }
                 }
-                this.writeManifest(fresh);
+                await this.writeManifest(fresh);
                 log.info(`pushed ${toPush.length} local account(s) to shared store`);
-            } catch (e) {
-                log.warn('failed to push local accounts to shared store:', (e as Error)?.message);
+            } catch (e: unknown) {
+                log.warn('failed to push local accounts to shared store:', errorMessage(e));
             }
         }
 
@@ -323,7 +393,7 @@ export class SharedAccountStore {
                     this.keyringService,
                     toPull.map(entry => keyringAccountKey(entry.email)),
                 );
-                let pulledCount = 0;
+                const writes: Promise<void>[] = [];
                 for (const entry of toPull) {
                     const em = entry.email.toLowerCase();
                     const raw = pulled.get(keyringAccountKey(em));
@@ -331,8 +401,10 @@ export class SharedAccountStore {
                         log.warn(`shared keyring entry missing or invalid for ${entry.email}`);
                         continue;
                     }
-                    await writeLocalTokens(entry.email, raw);
                     const existingIdx = nextAccounts.findIndex(a => a.email.toLowerCase() === em);
+                    // Preserve existing local email casing so SecretStorage lookup key matches account.email.
+                    const targetEmail = existingIdx >= 0 ? nextAccounts[existingIdx].email : entry.email;
+                    writes.push(writeLocalTokens(targetEmail, raw));
                     if (existingIdx >= 0) {
                         nextAccounts[existingIdx] = {
                             ...nextAccounts[existingIdx],
@@ -349,19 +421,19 @@ export class SharedAccountStore {
                     nextTokenTs[em] = entry.tokenUpdatedAt;
                     tokenTsChanged = true;
                     localChanged = true;
-                    pulledCount++;
                 }
-                if (pulledCount > 0) {
-                    log.info(`pulled ${pulledCount} account(s) from shared store`);
+                if (writes.length > 0) {
+                    await Promise.all(writes);
+                    log.info(`pulled ${writes.length} account(s) from shared store`);
                 }
-            } catch (e) {
-                log.warn('failed to pull accounts from shared store:', (e as Error)?.message);
+            } catch (e: unknown) {
+                log.warn('failed to pull accounts from shared store:', errorMessage(e));
             }
         }
 
-        // 5. Clean up local secrets for tombstoned accounts
-        for (const email of localDeleteEmails) {
-            await deleteLocalTokens(email).catch(() => { /* best-effort */ });
+        // 5. Clean up local secrets for tombstoned accounts in parallel
+        if (localDeleteEmails.length > 0) {
+            await Promise.allSettled(localDeleteEmails.map(email => deleteLocalTokens(email)));
         }
 
         return {
@@ -375,49 +447,56 @@ export class SharedAccountStore {
 
     /** Watch the shared manifest for edits from other IDEs/windows. */
     startWatching(onExternalChange: () => void): void {
+        this.dispose();
+        this.disposed = false;
+
         const dir = path.dirname(this.manifestPath);
         const base = path.basename(this.manifestPath);
         try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
 
         const trigger = () => {
+            if (this.disposed) return;
             if (this.watchTimer) clearTimeout(this.watchTimer);
             this.watchTimer = setTimeout(() => {
                 this.watchTimer = null;
-                try {
-                    const currentRaw = fs.readFileSync(this.manifestPath, 'utf8');
+                if (this.disposed) return;
+                void fs.promises.readFile(this.manifestPath, 'utf8').then(currentRaw => {
+                    if (this.disposed) return;
                     if (this.lastWrittenRaw !== null && currentRaw === this.lastWrittenRaw) {
                         return; // Our own write
                     }
-                } catch {
-                    return; // File absent
-                }
-                onExternalChange();
+                    onExternalChange();
+                }).catch(() => { /* file absent or unreadable */ });
             }, 200);
         };
 
         try {
             this.dirWatcher = fs.watch(dir, (_event, name) => {
-                if (name && name.toString() === base) trigger();
+                if (!this.disposed && name && name.toString() === base) trigger();
             });
-        } catch (e) {
-            log.warn('cannot watch shared accounts directory:', (e as Error)?.message);
+            this.dirWatcher.on('error', err => {
+                log.warn('shared accounts watcher error:', errorMessage(err));
+            });
+        } catch (e: unknown) {
+            log.warn('cannot watch shared accounts directory:', errorMessage(e));
         }
-        fs.watchFile(this.manifestPath, { interval: 2_000 }, (curr, prev) => {
-            if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) trigger();
-        });
-        this.watchingFile = true;
+        this.fileWatchListener = (curr, prev) => {
+            if (!this.disposed && (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size)) trigger();
+        };
+        fs.watchFile(this.manifestPath, { interval: 2_000 }, this.fileWatchListener);
     }
 
     dispose(): void {
+        this.disposed = true;
         if (this.watchTimer) {
             clearTimeout(this.watchTimer);
             this.watchTimer = null;
         }
         this.dirWatcher?.close();
         this.dirWatcher = null;
-        if (this.watchingFile) {
-            fs.unwatchFile(this.manifestPath);
-            this.watchingFile = false;
+        if (this.fileWatchListener) {
+            fs.unwatchFile(this.manifestPath, this.fileWatchListener);
+            this.fileWatchListener = null;
         }
     }
 }

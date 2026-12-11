@@ -6,7 +6,7 @@ import { AccountManager } from './accountManager';
 import { buildAccountCards } from './accountCardBuilder';
 import { setLearnedModelLabels } from '../services/usage/aggregator';
 import { PLACEHOLDER_MAP } from '../services/usage/types';
-import { isAgyMode, readAgyIdentity } from '../services/agyAuth';
+import { isAgyMode, readAgyIdentity, readAgyIdentityAsync, readAgyKeychainIdentity } from '../services/agyAuth';
 import { ServerDiscoveryService } from '../services/serverDiscovery';
 import { AccountSwitchService } from '../services/accountSwitch';
 import { TokenBaseService, TokenBaseData, WorkspaceContextData } from '../services/tokenBase';
@@ -186,6 +186,9 @@ export class QuotaManager {
         };
     }
     private getAccountCards(): AccountCard[] {
+        const trackedEmails = new Set(
+            this.accountManager.getAccounts().map(a => a.email.toLowerCase()),
+        );
         const cards = buildAccountCards(
             this.lastLocalData,
             this.lastTrackedQuotas,
@@ -194,6 +197,7 @@ export class QuotaManager {
             this.getSelectedModels(),
             this.lastLocalDataAt,
             this.pendingSwitchEmail,
+            trackedEmails,
         );
         return cards;
     }
@@ -691,18 +695,22 @@ export class QuotaManager {
             return null;
         }
 
-        // Before switching away, ensure the currently signed-in Antigravity
-        // account (if logged in natively via the IDE) is saved in Switchboard
-        // so overwriting the credential store does not lose it.
-        const currentEmail = this.lastActiveEmail
-            || this.lastLocalData?.userStatus?.email
-            || (isAgyMode() ? readAgyIdentity() : '');
-        if (isAgyMode() && (!currentEmail || !this.accountManager.hasAccount(currentEmail))) {
-            await this.accountManager.captureActiveAgyAccount({ forceKeychain: true }).catch(() => false);
+        // Before switching away, read the LIVE stored identity (not stale
+        // lastActiveEmail) so an account signed in natively via the IDE moments
+        // ago is always captured before we overwrite the credential store.
+        let liveStoredEmail = '';
+        if (isAgyMode()) {
+            liveStoredEmail = (await readAgyKeychainIdentity()) || await readAgyIdentityAsync();
+            if (!liveStoredEmail || !this.accountManager.hasAccount(liveStoredEmail)) {
+                await this.accountManager.captureActiveAgyAccount({ forceKeychain: true }).catch(() => false);
+            }
         }
 
         if (!opts.skipConfirm) {
-            const activeNow = currentEmail || (isAgyMode() ? readAgyIdentity() : '');
+            const activeNow = liveStoredEmail
+                || this.lastActiveEmail
+                || this.lastLocalData?.userStatus?.email
+                || '';
             const unsavedCurrent = !!activeNow
                 && activeNow.toLowerCase() !== account.email.toLowerCase()
                 && !this.accountManager.hasAccount(activeNow);

@@ -13,10 +13,24 @@
  */
 
 import * as path from 'path';
-import { spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
+import { errorMessage, isRecord } from '../shared/helpers';
+import { createLogger } from '../utils/logger';
+
+const log = createLogger('Keyring');
 
 const KEYRING_PREFIX = 'go-keyring-base64:';
 const SAFE_ID_RE = /^[\w.:@-]+$/;
+
+const activeChildren = new Set<ChildProcess>();
+
+/** Terminate any in-flight keyring helper subprocesses on extension deactivate. */
+export function disposeKeyringProcesses(): void {
+    for (const child of activeChildren) {
+        try { child.kill(); } catch { /* already exited */ }
+    }
+    activeChildren.clear();
+}
 
 function assertSafeId(label: string, value: string): void {
     if (!SAFE_ID_RE.test(value)) {
@@ -58,16 +72,27 @@ public static class AgCred {
 function run(cmd: string, args: string[], stdin?: string, strict = false, stderrIsError = true): Promise<string | null> {
     return new Promise((resolve, reject) => {
         const p = spawn(cmd, args, { windowsHide: true });
+        activeChildren.add(p);
         let stdout = '', stderr = '';
-        const timer = setTimeout(() => p.kill(), 20_000);
+        let settled = false;
+        const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            activeChildren.delete(p);
+            clearTimeout(timer);
+            fn();
+        };
+        const timer = setTimeout(() => {
+            try { p.kill(); } catch { /* already exited */ }
+        }, 20_000);
+        p.stdin.on('error', () => { /* child exited before reading stdin */ });
         p.stdout.on('data', d => { stdout += d; });
         p.stderr.on('data', d => { stderr += d; });
-        p.on('error', e => { clearTimeout(timer); strict ? reject(e) : resolve(null); });
-        p.on('close', code => {
-            clearTimeout(timer);
+        p.on('error', e => finish(() => { strict ? reject(e) : resolve(null); }));
+        p.on('close', code => finish(() => {
             if (code === 0 && !(strict && stderrIsError && stderr.trim())) return resolve(stdout);
             strict ? reject(new Error(`${path.basename(cmd)} exited ${code}: ${stderr.trim()}`)) : resolve(null);
-        });
+        }));
         p.stdin.end(stdin ?? '');
     });
 }
@@ -152,7 +177,7 @@ export async function deleteKeyringEntry(service: string, account: string): Prom
 
 /**
  * Batch-read multiple secrets under the same service.
- * On Windows, compiles AgCred once in a single PowerShell invocation.
+ * On Windows, compiles AgCred once and passes account keys via stdin JSON.
  */
 export async function readKeyringEntries(service: string, accounts: string[]): Promise<Map<string, string>> {
     assertSafeId('service', service);
@@ -161,24 +186,30 @@ export async function readKeyringEntries(service: string, accounts: string[]): P
     for (const a of accounts) assertSafeId('account', a);
 
     if (process.platform === 'win32') {
-        const list = accounts.map(a => `'${a}'`).join(',');
         const script = `${WIN_CRED_TYPE}
 $res = @{}
-foreach ($a in @(${list})) {
+$list = [Console]::In.ReadToEnd().Trim() | ConvertFrom-Json
+foreach ($a in @($list)) {
   $b = [AgCred]::Read('${service}:' + $a)
   if ($b -ne $null) { $res[$a] = $b }
 }
 [Console]::Out.Write(($res | ConvertTo-Json -Compress))`;
-        const raw = await runPowerShell(script);
+        const raw = await runPowerShell(script, JSON.stringify(accounts));
         if (!raw || !raw.trim()) return out;
         try {
-            const parsed = JSON.parse(raw.trim()) as Record<string, string>;
+            const parsed: unknown = JSON.parse(raw.trim());
+            if (!isRecord(parsed)) {
+                log.warn(`readKeyringEntries: unexpected non-object JSON for service '${service}'`);
+                return out;
+            }
             for (const [k, b64] of Object.entries(parsed)) {
                 if (typeof b64 === 'string' && b64.length > 0) {
                     out.set(k, Buffer.from(b64, 'base64').toString('utf8'));
                 }
             }
-        } catch { /* ignore malformed output */ }
+        } catch (err: unknown) {
+            log.warn(`readKeyringEntries: failed to parse PowerShell JSON for '${service}':`, errorMessage(err));
+        }
         return out;
     }
 
@@ -192,6 +223,7 @@ foreach ($a in @(${list})) {
 /**
  * Batch-write multiple secrets under the same service.
  * On Windows, compiles AgCred once and feeds all secrets over stdin JSON.
+ * On macOS, sends all commands in a single `security -i` invocation.
  */
 export async function writeKeyringEntries(
     service: string,
@@ -215,7 +247,14 @@ foreach ($it in @($items)) {
         return;
     }
 
-    for (const e of entries) {
-        await writeKeyringEntry(service, e.account, e.value);
+    if (process.platform === 'darwin') {
+        const cmds = entries.map(e => {
+            const encoded = KEYRING_PREFIX + Buffer.from(e.value, 'utf8').toString('base64');
+            return `add-generic-password -U -s ${service} -a ${e.account} -w ${encoded}`;
+        }).join('\n') + '\n';
+        await run('/usr/bin/security', ['-i'], cmds, true);
+        return;
     }
+
+    await Promise.all(entries.map(e => writeKeyringEntry(service, e.account, e.value)));
 }

@@ -1,8 +1,10 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { ViewState } from '../types';
 import { QuotaManager } from '../managers/quotaManager';
 import { getWebviewContent } from '../templates/webviewTemplate';
 import { getPricing } from '../shared/usage-components';
+import { errorMessage, isRecord } from '../shared/helpers';
 import { ConversationGuard } from '../services/conversationGuard';
 import { createLogger } from '../utils/logger';
 
@@ -26,13 +28,15 @@ export class QuotaViewProvider implements vscode.WebviewViewProvider {
 
         webviewView.webview.options = {
             enableScripts: true,
-            localResourceRoots: [this.extensionUri],
+            localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, 'out', 'webview')],
         };
 
-        webviewView.webview.onDidReceiveMessage(async (msg) => {
+        const msgDisp = webviewView.webview.onDidReceiveMessage(async (raw: unknown) => {
+            if (!isRecord(raw) || typeof raw.type !== 'string') return;
+            const msg = raw;
             switch (msg.type) {
                 case 'weblog':
-                    log.info(`[WEBVIEW_LOG] ${msg.msg}`);
+                    if (typeof msg.msg === 'string') log.info(`[WEBVIEW_LOG] ${msg.msg}`);
                     break;
                 case 'ready':
                     log.info('MSG: ready received');
@@ -42,41 +46,61 @@ export class QuotaViewProvider implements vscode.WebviewViewProvider {
                     // Then silently fetch fresh quota in background.
                     // Without this, a re-opened panel shows stale data until the
                     // next host poll (retainContextWhenHidden is off).
-                    this.quotaManager.refresh();
+                    void this.quotaManager.refresh().catch((e: unknown) =>
+                        log.warn('refresh on ready failed:', errorMessage(e)));
                     break;
                 case 'refresh':
-                    this.quotaManager.refresh();
+                    void this.quotaManager.refresh().catch((e: unknown) =>
+                        log.warn('manual refresh failed:', errorMessage(e)));
                     break;
                 case 'setPollInterval':
-                    this.quotaManager.setPollInterval(Number(msg.ms));
+                    if (typeof msg.ms === 'number' || typeof msg.ms === 'string') {
+                        this.quotaManager.setPollInterval(Number(msg.ms));
+                    }
                     break;
                 case 'refreshTokenOnly':
-                    this.quotaManager.refreshTokenOnly();
+                    void this.quotaManager.refreshTokenOnly().catch((e: unknown) =>
+                        log.warn('refreshTokenOnly failed:', errorMessage(e)));
                     break;
                 case 'openFile': {
                     const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri;
-                    if (!wsRoot || !msg.path) break;
+                    if (!wsRoot || typeof msg.path !== 'string' || !msg.path) break;
 
-                    const isSkillDir = /^\.agent\/skills\/[^/]+$/.test(msg.path);
+                    const isSkillDir = /^\.agents?\/skills\/[^/]+$/.test(msg.path);
                     const filePath = isSkillDir ? msg.path + '/SKILL.md' : msg.path;
+                    const resolvedRoot = path.resolve(wsRoot.fsPath);
+                    const resolvedTarget = path.resolve(resolvedRoot, filePath);
+                    const resolvedRaw = path.resolve(resolvedRoot, msg.path);
+                    const withinRoot = (p: string) =>
+                        p === resolvedRoot || p.startsWith(resolvedRoot + path.sep);
+                    if (!withinRoot(resolvedTarget) || !withinRoot(resolvedRaw)) {
+                        log.warn(`openFile rejected out-of-workspace path: ${msg.path}`);
+                        break;
+                    }
 
                     try {
-                        const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(wsRoot, filePath));
+                        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(resolvedTarget));
                         await vscode.window.showTextDocument(doc, { preview: true });
                     } catch {
-                        // Fallback: try without SKILL.md suffix
-                        const fallbackDoc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(wsRoot, msg.path));
-                        await vscode.window.showTextDocument(fallbackDoc, { preview: true });
+                        try {
+                            const fallbackDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(resolvedRaw));
+                            await vscode.window.showTextDocument(fallbackDoc, { preview: true });
+                        } catch (e: unknown) {
+                            log.warn(`openFile failed for ${msg.path}:`, errorMessage(e));
+                        }
                     }
                     break;
                 }
                 case 'toggleModel':
-                    await this.quotaManager.toggleStatusBarModel(msg.modelId, msg.isVisible);
+                    if (typeof msg.modelId === 'string' && typeof msg.isVisible === 'boolean') {
+                        await this.quotaManager.toggleStatusBarModel(msg.modelId, msg.isVisible);
+                    }
                     break;
                 case 'setPinnedModel': {
+                    if (typeof msg.accountKey !== 'string') break;
                     // Persist pin state in globalState so it survives panel reload & extension restart
                     const pins = this.quotaManager.getPinnedModels();
-                    if (msg.modelId) {
+                    if (typeof msg.modelId === 'string' && msg.modelId) {
                         pins[msg.accountKey] = msg.modelId;
                     } else {
                         delete pins[msg.accountKey];
@@ -90,32 +114,38 @@ export class QuotaViewProvider implements vscode.WebviewViewProvider {
                     break;
                 }
                 case 'addAccount':
-                    vscode.commands.executeCommand('ag.addAccount');
+                    void vscode.commands.executeCommand('ag.addAccount');
                     break;
                 case 'addAccountByToken':
-                    vscode.commands.executeCommand('ag.addAccountByToken');
+                    void vscode.commands.executeCommand('ag.addAccountByToken');
                     break;
                 case 'removeAccount':
-                    vscode.commands.executeCommand('ag.removeAccount', msg.accountId);
+                    if (typeof msg.accountId === 'string') {
+                        void vscode.commands.executeCommand('ag.removeAccount', msg.accountId);
+                    }
                     break;
                 case 'switchAccount':
-                    this.quotaManager.switchAccount(msg.accountId).catch(e =>
-                        log.error('switchAccount unhandled:', e?.message || e));
+                    if (typeof msg.accountId === 'string') {
+                        this.quotaManager.switchAccount(msg.accountId).catch((e: unknown) =>
+                            log.error('switchAccount unhandled:', errorMessage(e)));
+                    }
                     break;
                 case 'copyToken':
-                    this.quotaManager.copyToken(msg.accountId);
+                    if (typeof msg.accountId === 'string') {
+                        void this.quotaManager.copyToken(msg.accountId);
+                    }
                     break;
                 case 'openUsagePanel':
-                    vscode.commands.executeCommand('ag.openUsageStats');
+                    void vscode.commands.executeCommand('ag.openUsageStats');
                     break;
                 case 'openContextDetail':
-                    vscode.commands.executeCommand('ag.openContextDetail');
+                    void vscode.commands.executeCommand('ag.openContextDetail');
                     break;
                 case 'setUsageRange':
-                    this.handleUsageRange(msg.range);
+                    if (typeof msg.range === 'string') this.handleUsageRange(msg.range);
                     break;
                 case 'fixConversations':
-                    vscode.commands.executeCommand('ag.fixConversations');
+                    void vscode.commands.executeCommand('ag.fixConversations');
                     break;
                 case 'dismissConvFix':
                     if (this.convGuard) this.convGuard.dismiss();
@@ -126,12 +156,19 @@ export class QuotaViewProvider implements vscode.WebviewViewProvider {
         // Refresh quota when panel becomes visible again after being hidden.
         // The webview timer dies when the panel is collapsed (retainContextWhenHidden
         // is not set for sidebar views), so cached data can go stale.
-        webviewView.onDidChangeVisibility(() => {
+        const visDisp = webviewView.onDidChangeVisibility(() => {
             if (webviewView.visible) {
                 log.info('panel re-shown → refreshing');
                 this.quotaManager.pushCachedData();
-                this.quotaManager.refresh();
+                void this.quotaManager.refresh().catch((e: unknown) =>
+                    log.warn('refresh on visibility failed:', errorMessage(e)));
             }
+        });
+
+        webviewView.onDidDispose(() => {
+            msgDisp.dispose();
+            visDisp.dispose();
+            if (this._view === webviewView) this._view = undefined;
         });
 
         webviewView.webview.html = getWebviewContent(webviewView.webview, this.extensionUri);

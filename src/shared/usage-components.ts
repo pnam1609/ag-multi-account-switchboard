@@ -5,7 +5,7 @@
  */
 
 import { fmtNum, fmtBig, fmtShortDate, escHtml, localDateKey } from './helpers';
-import { DailyBucket, HourlyBucket, ModelBucket, CascadeBucket, MonthlyBucket, MonthlyModelEntry, ProviderBucket, WeekdayBucket } from '../types';
+import { DailyBucket, HourlyBucket, ModelBucket, CascadeBucket, MonthlyBucket, MonthlyModelEntry, ProviderBucket, WeekdayBucket } from './usageTypes';
 import {
     CASCADE_LIST_LIMIT, CASCADE_TITLE_MAX_LEN,
     CASCADE_ENRICHED_LIMIT, CASCADE_ENRICHED_TITLE_MAX_LEN,

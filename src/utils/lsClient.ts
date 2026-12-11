@@ -17,7 +17,7 @@ import * as https from 'https';
 import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import {
     LS_CERT_PATHS, LS_PROCESS_GREP, SERVER_PROCESS_GREP_E, WIN_HUB_MARK, workspaceIdFromArgs, withoutOrphanHubs, LS_SERVICE_PATH, csrfFromArgs, isWindows,
@@ -27,6 +27,24 @@ import {
 import { collectBuffer } from './http';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+/**
+ * Query live Antigravity LS / non-orphan agy hub processes on Windows via
+ * powershell.exe directly (no cmd.exe wrapper, windowsHide: true).
+ */
+export async function queryWindowsServerProcesses(format: 'pid-cmd' | 'pid-ppid-cmd'): Promise<string[]> {
+    const projection = format === 'pid-ppid-cmd'
+        ? "'{0}|||{1}|||{2}' -f $_.ProcessId, $_.ParentProcessId, $_.CommandLine"
+        : "'{0} {1}' -f $_.ProcessId, $_.CommandLine";
+    const script = `$all = Get-CimInstance Win32_Process; $live = @{}; foreach ($x in $all) { $live[$x.ProcessId] = $true }; $all | Where-Object { $_.CommandLine -like '*${LS_PROCESS_GREP}*' -or ($_.CommandLine -like '*${WIN_HUB_MARK}*' -and $_.ParentProcessId -and $live.ContainsKey($_.ParentProcessId)) } | ForEach-Object { ${projection} }`;
+    const { stdout } = await execFileAsync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { timeout: PROCESS_EXEC_TIMEOUT_MS, windowsHide: true },
+    );
+    return stdout.split('\n').map(l => l.trim()).filter(Boolean);
+}
 
 /**
  * Returns raw command-line strings for all processes matching `grep` on Windows.
@@ -175,12 +193,8 @@ export async function findLSEndpoints(): Promise<LsEndpoint[]> {
     try {
         let lines: string[];
         if (isWindows) {
-            // Emit "PID <args>" so the same parser works on both platforms,
-            // dropping orphaned hubs whose parent process is already gone.
-            const ps = `powershell -NoProfile -Command "$all = Get-CimInstance Win32_Process; $live = @{}; foreach ($x in $all) { $live[$x.ProcessId] = $true }; $all | Where-Object { $_.CommandLine -like '*${LS_PROCESS_GREP}*' -or ($_.CommandLine -like '*${WIN_HUB_MARK}*' -and $_.ParentProcessId -and $live.ContainsKey($_.ParentProcessId)) } | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.CommandLine }"`;
             try {
-                const { stdout } = await execAsync(ps, { timeout: PROCESS_EXEC_TIMEOUT_MS });
-                lines = stdout.split('\n').map(l => l.trim()).filter(Boolean);
+                lines = await queryWindowsServerProcesses('pid-cmd');
             } catch {
                 // No PID available from this fallback — argv ports only.
                 lines = (await getWindowsProcessLines(LS_PROCESS_GREP)).map(l => `0 ${l}`);

@@ -25,6 +25,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { readKeyringEntry, writeKeyringEntry } from './keyring';
+import { isRecord } from '../shared/helpers';
 
 export const AGY_TOKEN_FILE = path.join(os.homedir(), '.gemini', 'jetski-standalone-oauth-token');
 export const AGY_BINARY = path.join(os.homedir(), '.gemini', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy');
@@ -47,10 +48,16 @@ export function isAgyMode(): boolean {
         let hasAgyExt = false;
         let hasUss = false;
         try {
-            const vsc = require('vscode');
-            appRoot = (vsc.env?.appRoot as string) || '';
-            hasAgyExt = Boolean(vsc.extensions?.getExtension?.('google.google-antigravity'));
-            hasUss = Boolean((vsc as any).antigravityUnifiedStateSync);
+            const vsc: unknown = require('vscode');
+            if (isRecord(vsc)) {
+                if (isRecord(vsc.env) && typeof vsc.env.appRoot === 'string') {
+                    appRoot = vsc.env.appRoot;
+                }
+                if (isRecord(vsc.extensions) && typeof vsc.extensions.getExtension === 'function') {
+                    hasAgyExt = Boolean((vsc.extensions.getExtension as (id: string) => unknown)('google.google-antigravity'));
+                }
+                hasUss = Boolean(vsc.antigravityUnifiedStateSync);
+            }
         } catch { /* outside the extension host */ }
 
         if (hasAgyExt || (appRoot && fs.existsSync(path.join(appRoot, 'extensions', 'agy')))) {
@@ -83,7 +90,10 @@ export function writeKeyringRaw(value: string): Promise<void> {
 export async function readKeychainJson(): Promise<Record<string, unknown> | null> {
     const raw = await readKeyringRaw().catch(() => null);
     if (!raw) return null;
-    try { return JSON.parse(raw); } catch { return null; }
+    try {
+        const parsed: unknown = JSON.parse(raw);
+        return isRecord(parsed) ? parsed : null;
+    } catch { return null; }
 }
 
 export function writeKeychainJson(value: Record<string, unknown>): Promise<void> {
@@ -98,16 +108,27 @@ export async function readAgyKeychainIdentity(): Promise<string> {
 
 export function readAgyIdentity(): string {
     try {
-        return JSON.parse(fs.readFileSync(AGY_TOKEN_FILE, 'utf8')).id_token_email || '';
+        const parsed: unknown = JSON.parse(fs.readFileSync(AGY_TOKEN_FILE, 'utf8'));
+        return isRecord(parsed) && typeof parsed.id_token_email === 'string' ? parsed.id_token_email : '';
+    } catch { return ''; }
+}
+
+/** Async version of readAgyIdentity — avoids synchronous disk I/O in async paths. */
+export async function readAgyIdentityAsync(): Promise<string> {
+    try {
+        const raw = await fs.promises.readFile(AGY_TOKEN_FILE, 'utf8');
+        const parsed: unknown = JSON.parse(raw);
+        return isRecord(parsed) && typeof parsed.id_token_email === 'string' ? parsed.id_token_email : '';
     } catch { return ''; }
 }
 
 export interface AgyStoredSession {
+    /** May be empty when Antigravity's native Windows login omits id_token_email from the credential store. */
     email: string;
     accessToken: string;
     refreshToken: string;
     expiryTimestamp: number;
-    /** Best-effort timestamp (epoch ms) when this session was written, for tombstone checks. */
+    /** Best-effort timestamp (epoch ms) when this session was written, or 0 if unknown. */
     updatedAt: number;
 }
 
@@ -120,19 +141,25 @@ export async function readAgyStoredSession(): Promise<AgyStoredSession | null> {
     let fileDoc: Record<string, unknown> | null = null;
     let fileMtime = 0;
     try {
-        fileMtime = fs.statSync(AGY_TOKEN_FILE).mtimeMs;
-        fileDoc = JSON.parse(fs.readFileSync(AGY_TOKEN_FILE, 'utf8'));
+        const [stat, raw] = await Promise.all([
+            fs.promises.stat(AGY_TOKEN_FILE),
+            fs.promises.readFile(AGY_TOKEN_FILE, 'utf8'),
+        ]);
+        fileMtime = stat.mtimeMs;
+        const parsed: unknown = JSON.parse(raw);
+        fileDoc = isRecord(parsed) ? parsed : null;
     } catch { /* absent or unreadable */ }
 
     const keychainDoc = await readKeychainJson();
-    const doc = (keychainDoc && keychainDoc.token) ? keychainDoc : fileDoc;
-    if (!doc || typeof doc !== 'object') return null;
+    const doc = (keychainDoc && isRecord(keychainDoc.token)) ? keychainDoc : fileDoc;
+    if (!doc) return null;
 
-    const email = typeof doc.id_token_email === 'string' ? doc.id_token_email.trim() : '';
-    const tok = doc.token && typeof doc.token === 'object' ? doc.token as Record<string, unknown> : null;
+    const rawEmail = typeof doc.id_token_email === 'string' ? doc.id_token_email.trim() : '';
+    const email = rawEmail.includes('@') ? rawEmail : '';
+    const tok = isRecord(doc.token) ? doc.token : null;
     const accessToken = typeof tok?.access_token === 'string' ? tok.access_token : '';
     const refreshToken = typeof tok?.refresh_token === 'string' ? tok.refresh_token : '';
-    if (!email || !email.includes('@') || !refreshToken) return null;
+    if (!refreshToken) return null;
 
     let expiryTimestamp = 0;
     if (typeof tok?.expiry === 'string') {
@@ -144,14 +171,12 @@ export async function readAgyStoredSession(): Promise<AgyStoredSession | null> {
     }
 
     const fileEmail = typeof fileDoc?.id_token_email === 'string' ? fileDoc.id_token_email.trim().toLowerCase() : '';
-    let updatedAt: number;
-    if (fileMtime > 0 && fileEmail === email.toLowerCase()) {
+    let updatedAt = 0;
+    if (fileMtime > 0 && email && fileEmail === email.toLowerCase()) {
         updatedAt = fileMtime;
     } else if (expiryTimestamp > 0) {
-        // Approximate issue time (~1h before expiry) when keychain differs from file.
+        // Approximate issue time (~1h before expiry) when keychain differs from file or file is absent.
         updatedAt = Math.max(0, (expiryTimestamp - 3600) * 1000);
-    } else {
-        updatedAt = Date.now();
     }
 
     return { email, accessToken, refreshToken, expiryTimestamp, updatedAt };

@@ -2,12 +2,22 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 import { ServerInfo } from '../types';
 import { LS_PROCESS_GREP, SERVER_PROCESS_GREP_E, WIN_HUB_MARK, workspaceIdFromArgs, withoutOrphanHubs, csrfFromArgs, isWindows, CASCADE_PROBE_TIMEOUT_MS, PROCESS_EXEC_TIMEOUT_MS } from '../constants';
-import { getWindowsProcessLines, callLsJson } from '../utils/lsClient';
+import { getWindowsProcessLines, queryWindowsServerProcesses, callLsJson } from '../utils/lsClient';
+import { errorMessage } from '../shared/helpers';
 import { createLogger } from '../utils/logger';
 
 const log = createLogger('ServerDiscovery');
 
 const execAsync = promisify(exec);
+
+interface ServerCandidate {
+    pid: string;
+    ppid?: number;
+    csrfToken: string;
+    wsId?: string;
+    httpsPort?: number;
+    hubPort?: number;
+}
 
 export class ServerDiscoveryService {
 
@@ -154,7 +164,7 @@ export class ServerDiscoveryService {
     }
 
     /** macOS / Linux: use ps to find candidates */
-    private async findCandidatesUnix(): Promise<{ pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[]> {
+    private async findCandidatesUnix(): Promise<ServerCandidate[]> {
         const { stdout } = await execAsync(
             `ps -A -ww -o pid,ppid,args | grep -E "${SERVER_PROCESS_GREP_E}" | grep -v grep`
         );
@@ -162,23 +172,19 @@ export class ServerDiscoveryService {
     }
 
     /** Windows: use PowerShell + wmic fallback to find candidates (with PID and PPID) */
-    private async findCandidatesWindows(): Promise<{ pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[]> {
-        // Emit "PID|||PPID|||CommandLine" per process, dropping orphaned hubs whose parent is gone.
-        // Triple-pipe separator is safe — never appears in process command lines.
-        const ps = `powershell -NoProfile -Command "$all = Get-CimInstance Win32_Process; $live = @{}; foreach ($x in $all) { $live[$x.ProcessId] = $true }; $all | Where-Object { $_.CommandLine -like '*${LS_PROCESS_GREP}*' -or ($_.CommandLine -like '*${WIN_HUB_MARK}*' -and $_.ParentProcessId -and $live.ContainsKey($_.ParentProcessId)) } | ForEach-Object { '{0}|||{1}|||{2}' -f $_.ProcessId, $_.ParentProcessId, $_.CommandLine }"`;
+    private async findCandidatesWindows(): Promise<ServerCandidate[]> {
         const wmicFallback = `wmic process where "CommandLine like '%${LS_PROCESS_GREP}%' or CommandLine like '%${WIN_HUB_MARK}%'" get ProcessId,CommandLine /format:csv 2>nul`;
 
         let rawLines: string[] = [];
 
         try {
-            const { stdout } = await execAsync(ps, { timeout: PROCESS_EXEC_TIMEOUT_MS });
-            rawLines = stdout.split('\n').map(l => l.trim()).filter(Boolean);
+            rawLines = await queryWindowsServerProcesses('pid-ppid-cmd');
             log.info(`findCandidatesWindows: PowerShell returned ${rawLines.length} line(s)`);
-        } catch (e: any) {
-            log.warn(`findCandidatesWindows: PowerShell failed (${e?.message}) — trying wmic CSV fallback`);
+        } catch (e: unknown) {
+            log.warn(`findCandidatesWindows: PowerShell failed (${errorMessage(e)}) — trying wmic CSV fallback`);
             try {
                 // wmic CSV: "Node,CommandLine,ProcessId" header + data rows
-                const { stdout } = await execAsync(wmicFallback, { timeout: PROCESS_EXEC_TIMEOUT_MS });
+                const { stdout } = await execAsync(wmicFallback, { timeout: PROCESS_EXEC_TIMEOUT_MS, windowsHide: true });
                 const csvLines = stdout.split('\n').map(l => l.trim()).filter(Boolean);
                 // Skip header row, convert "Node,CmdLine,PID" → "PID|||CmdLine"
                 for (const line of csvLines.slice(1)) {
@@ -190,8 +196,8 @@ export class ServerDiscoveryService {
                     }
                 }
                 log.info(`findCandidatesWindows: wmic CSV returned ${rawLines.length} line(s)`);
-            } catch (e2: any) {
-                log.warn(`findCandidatesWindows: wmic also failed (${e2?.message}) — falling back to CommandLine-only (pid=0)`);
+            } catch (e2: unknown) {
+                log.warn(`findCandidatesWindows: wmic also failed (${errorMessage(e2)}) — falling back to CommandLine-only (pid=0)`);
                 rawLines = (await getWindowsProcessLines(LS_PROCESS_GREP)).map(l => `0|||${l}`);
             }
         }
@@ -223,8 +229,8 @@ export class ServerDiscoveryService {
     }
 
     /** Parse `ps` stdout into candidates */
-    private parsePsOutput(stdout: string): { pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[] {
-        const candidates: { pid: string; ppid?: number; csrfToken: string; wsId?: string; httpsPort?: number; hubPort?: number }[] = [];
+    private parsePsOutput(stdout: string): ServerCandidate[] {
+        const candidates: ServerCandidate[] = [];
         for (const line of stdout.split('\n')) {
             if (!line.trim()) continue;
             const pidMatch = line.trim().match(/^(\d+)\s+(\d+)\s/);

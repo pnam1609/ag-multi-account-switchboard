@@ -107,6 +107,11 @@ export function buildAccountCards(
      * the account actually in use.
      */
     pendingEmailRaw = '',
+    /**
+     * Authoritative set of lowercase emails saved in AccountManager.
+     * Falls back to emails present in trackedQuotas when omitted.
+     */
+    trackedEmails?: ReadonlySet<string>,
 ): AccountCard[] {
     // Authority on "which account is in use" is USS — the same record
     // Antigravity's own profile menu reads. It deliberately is NOT whichever
@@ -147,8 +152,10 @@ export function buildAccountCards(
         const isTransitioning = !!(
             switchActive && pendingEmail && localEmail && pendingEmail !== localEmail
         );
-        const isTrackedLocal = !!localEmail && trackedQuotas.some(
-            t => (t.account.email || '').toLowerCase() === localEmail
+        const isTrackedLocal = !!localEmail && (
+            trackedEmails
+                ? trackedEmails.has(localEmail)
+                : trackedQuotas.some(t => (t.account.email || '').toLowerCase() === localEmail)
         );
 
         cards.push({

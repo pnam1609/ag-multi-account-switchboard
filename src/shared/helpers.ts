@@ -107,15 +107,43 @@ export function fmtShortDate(iso: string): string {
     return months[parseInt(parts[1], 10) - 1] + ' ' + parseInt(parts[2], 10);
 }
 
-// ─── HTML/Security helpers ───
+// ─── Runtime type & error helpers ───
 
-/** HTML entity escape */
-export function escHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+/** Narrow an unknown value to a non-null plain object record. */
+export function isRecord(v: unknown): v is Record<string, unknown> {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** CSP nonce generator */
+/** Extract a human-readable message from an unknown thrown value. */
+export function errorMessage(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+}
+
+// ─── HTML/Security helpers ───
+
+const HTML_ESCAPE_MAP: Record<string, string> = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+};
+
+/** HTML entity escape (safe for text nodes and quoted attributes). */
+export function escHtml(s: string): string {
+    return s.replace(/[&<>"']/g, ch => HTML_ESCAPE_MAP[ch] ?? ch);
+}
+
+/** Cryptographically strong CSP nonce generator (works in Node 20+ and browser). */
 export function getNonce(): string {
+    const bytes = new Uint8Array(16);
+    const webCrypto = (globalThis as { crypto?: { getRandomValues?: (arr: Uint8Array) => Uint8Array } }).crypto;
+    if (webCrypto?.getRandomValues) {
+        webCrypto.getRandomValues(bytes);
+        let hex = '';
+        for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+        return hex;
+    }
     let text = '';
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
     for (let i = 0; i < 32; i++) text += chars.charAt(Math.floor(Math.random() * chars.length));
